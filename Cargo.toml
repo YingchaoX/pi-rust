@@ -1,0 +1,57 @@
+[package]
+name = "pi-rust"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94.1"
+license = "MIT"
+description = "A Rust learning implementation of the Pi agent harness"
+repository = "https://github.com/YingchaoX/pi-rust"
+readme = "README.md"
+keywords = ["ai", "agent", "harness", "rpc", "coding-agent"]
+categories = ["command-line-utilities", "development-tools"]
+
+[lib]
+name = "pi_rust"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pi-rust"
+path = "src/main.rs"
+
+[[bin]]
+name = "sync-models"
+path = "src/bin/sync-models.rs"
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+aws-config = { version = "1", features = ["behavior-version-latest"] }
+aws-credential-types = "1"
+aws-sdk-bedrockruntime = "1"
+aws-smithy-types = "1"
+aws-smithy-runtime-api = "1"
+aws-types = "1"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = "0.7"
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"

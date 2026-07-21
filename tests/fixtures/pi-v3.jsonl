@@ -1,0 +1,3 @@
+{"type":"session","version":3,"id":"019f8495-79a3-7356-9094-2a84846a944e","timestamp":"2026-07-21T12:10:16.355Z","cwd":"/tmp/pi-v3-fixture"}
+{"type":"message","id":"a1b2c3d4","parentId":null,"timestamp":"2026-07-21T12:10:16.356Z","message":{"role":"user","content":[{"type":"text","text":"from-pi"}],"timestamp":1784635816356}}
+{"type":"message","id":"e5f6a7b8","parentId":"a1b2c3d4","timestamp":"2026-07-21T12:10:16.357Z","message":{"role":"assistant","content":[{"type":"text","text":"hello"}],"provider":"deepseek","model":"deepseek-v4-flash","usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"stop","timestamp":1784635816357}}

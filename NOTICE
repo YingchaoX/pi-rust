@@ -1,0 +1,7 @@
+pi-rust is an independent Rust learning implementation inspired by the Pi
+agent harness (https://github.com/earendil-works/pi), originally authored by
+Mario Zechner and distributed under the MIT License.
+
+Compatibility work is pinned to local upstream commit
+3a40794ea14c6202586cc203d5b928eca9f6b673 (v0.80.10-46-g3a40794e).
+

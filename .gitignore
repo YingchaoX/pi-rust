@@ -1,0 +1,28 @@
+# Rust build output
+/target/
+*.profraw
+lcov.info
+cobertura.xml
+tarpaulin-report.html
+
+# Local harness state and session transcripts
+/.pi-rust/
+*.jsonl
+!tests/fixtures/*.jsonl
+
+# Secrets and local environment overrides
+.env
+.env.*
+!.env.example
+
+# Editors and operating systems
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Logs and scratch files
+*.log
+*.tmp
