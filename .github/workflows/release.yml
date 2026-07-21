@@ -124,9 +124,17 @@ jobs:
         working-directory: dist
         run: sha256sum *.tar.gz *.zip > SHA256SUMS
 
-      - name: Create GitHub release
+      - name: Publish GitHub release assets
         working-directory: dist
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release create "$GITHUB_REF_NAME" ./*.tar.gz ./*.zip SHA256SUMS --verify-tag --generate-notes --title "$GITHUB_REF_NAME"
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" ./*.tar.gz ./*.zip SHA256SUMS --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" ./*.tar.gz ./*.zip SHA256SUMS \
+              --verify-tag \
+              --generate-notes \
+              --title "$GITHUB_REF_NAME"
+          fi
