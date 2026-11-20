@@ -11,7 +11,11 @@ fn rpc_uses_clean_lf_jsonl_and_correlates_ids() {
             "--mode",
             "rpc",
             "--provider",
-            "amazon-bedrock",
+            "openai-compatible",
+            "--model",
+            "local-model",
+            "--base-url",
+            "http://127.0.0.1:1/v1",
             "--ephemeral",
             "--approve",
             "--no-context-files",
@@ -54,6 +58,7 @@ fn rpc_uses_clean_lf_jsonl_and_correlates_ids() {
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|line| line["type"] == "response")
         .collect::<Vec<_>>();
     assert_eq!(responses.len(), 5);
     for (response, id) in
@@ -66,7 +71,7 @@ fn rpc_uses_clean_lf_jsonl_and_correlates_ids() {
     }
     assert_eq!(responses[0]["success"], true);
     assert_eq!(responses[1]["data"]["commands"], serde_json::json!([]));
-    assert_eq!(responses[2]["success"], false);
+    assert_eq!(responses[2]["data"]["disposition"], "queued");
     assert!(responses[3]["error"].as_str().unwrap().contains("image"));
     assert_eq!(responses[4]["success"], false);
 }

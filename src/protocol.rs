@@ -23,7 +23,12 @@ pub enum AssistantContent {
     },
     Thinking {
         thinking: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            rename = "thinkingSignature",
+            alias = "signature",
+            skip_serializing_if = "Option::is_none"
+        )]
         signature: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         redacted: bool,
@@ -150,6 +155,7 @@ pub enum StopReason {
 )]
 pub enum Message {
     User {
+        #[serde(deserialize_with = "user_content")]
         content: Vec<UserContent>,
         timestamp: u64,
     },
@@ -166,6 +172,7 @@ pub enum Message {
     ToolResult {
         tool_call_id: String,
         tool_name: String,
+        #[serde(deserialize_with = "tool_result_text")]
         content: String,
         is_error: bool,
         timestamp: u64,
@@ -188,6 +195,39 @@ pub enum Message {
         tokens_before: u64,
         timestamp: u64,
     },
+}
+
+fn user_content<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<UserContent>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Wire {
+        Text(String),
+        Blocks(Vec<UserContent>),
+    }
+    Ok(match Wire::deserialize(deserializer)? {
+        Wire::Text(text) => vec![UserContent::Text { text }],
+        Wire::Blocks(blocks) => blocks,
+    })
+}
+
+fn tool_result_text<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Wire {
+        Text(String),
+        Blocks(Vec<Value>),
+    }
+    Ok(match Wire::deserialize(deserializer)? {
+        Wire::Text(text) => text,
+        Wire::Blocks(blocks) => blocks
+            .iter()
+            .filter(|block| block["type"] == "text")
+            .filter_map(|block| block["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    })
 }
 
 impl Message {
@@ -216,6 +256,25 @@ impl Message {
 )]
 pub enum ProviderEvent {
     Start,
+    UsageUpdate {
+        usage: Usage,
+    },
+    IndexedTextDelta {
+        index: usize,
+        delta: String,
+        thinking: bool,
+    },
+    TextStart,
+    TextEnd {
+        content: String,
+    },
+    ThinkingStart,
+    ThinkingEnd {
+        content: String,
+    },
+    ToolCallEnd {
+        tool_call: AssistantContent,
+    },
     TextDelta {
         delta: String,
     },
@@ -254,8 +313,9 @@ pub enum AgentEvent {
         message: Message,
     },
     MessageUpdate {
-        message: Message,
+        usage: Usage,
         update: ProviderEvent,
+        content_index: usize,
     },
     MessageEnd {
         message: Message,
@@ -268,6 +328,7 @@ pub enum AgentEvent {
     ToolExecutionUpdate {
         tool_call_id: String,
         tool_name: String,
+        args: Value,
         partial_result: String,
     },
     ToolExecutionEnd {
@@ -312,7 +373,9 @@ pub enum AgentEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         final_error: Option<String>,
     },
-    AgentSettled,
+    AgentSettled {
+        aborted: bool,
+    },
 }
 
 #[must_use]
@@ -323,4 +386,97 @@ pub fn now_ms() -> u64 {
         .unwrap_or_default()
         .as_millis();
     u64::try_from(millis).unwrap_or(u64::MAX)
+}
+
+pub fn wire_message(message: &Message, api: Option<&str>) -> serde_json::Result<Value> {
+    let mut value = serde_json::to_value(message)?;
+    message_to_wire(&mut value, api);
+    Ok(value)
+}
+
+fn tool_content(text: &str) -> Value {
+    serde_json::json!([{ "type": "text", "text": text }])
+}
+
+fn message_to_wire(message: &mut Value, api: Option<&str>) {
+    if message["role"] == "assistant"
+        && let Some(api) = api
+    {
+        message["api"] = Value::String(api.to_owned());
+    }
+    if message["role"] == "toolResult" {
+        let content = tool_content(message["content"].as_str().unwrap_or_default());
+        message["content"] = content;
+    }
+}
+
+/// Convert internal events to the Pi RPC and JSONL wire format.
+pub fn json_event(event: &AgentEvent, api: Option<&str>) -> serde_json::Result<Value> {
+    use serde_json::json;
+
+    if let AgentEvent::MessageUpdate {
+        usage,
+        update,
+        content_index,
+    } = event
+    {
+        let delta = match update {
+            ProviderEvent::Start | ProviderEvent::UsageUpdate { .. } => json!({"type":"start"}),
+            ProviderEvent::IndexedTextDelta {
+                delta, thinking, ..
+            } => {
+                json!({"type": if *thinking {"thinking_delta"} else {"text_delta"}, "contentIndex":content_index, "delta":delta})
+            }
+
+            ProviderEvent::TextStart => json!({"type":"text_start","contentIndex":content_index}),
+            ProviderEvent::TextEnd { content } => {
+                json!({"type":"text_end","contentIndex":content_index,"content":content})
+            }
+            ProviderEvent::ThinkingStart => {
+                json!({"type":"thinking_start","contentIndex":content_index})
+            }
+            ProviderEvent::ThinkingEnd { content } => {
+                json!({"type":"thinking_end","contentIndex":content_index,"content":content})
+            }
+            ProviderEvent::ToolCallEnd { tool_call } => {
+                json!({"type":"toolcall_end","contentIndex":content_index,"toolCall":tool_call})
+            }
+
+            ProviderEvent::TextDelta { delta } => {
+                json!({"type":"text_delta","contentIndex":content_index,"delta":delta})
+            }
+            ProviderEvent::ThinkingDelta { delta } => {
+                json!({"type":"thinking_delta","contentIndex":content_index,"delta":delta})
+            }
+            ProviderEvent::ToolCallStart { id, name, .. } => {
+                json!({"type":"toolcall_start","contentIndex":content_index,"id":id,"toolName":name})
+            }
+            ProviderEvent::ToolCallDelta { delta, .. } => {
+                json!({"type":"toolcall_delta","contentIndex":content_index,"delta":delta})
+            }
+        };
+        return Ok(json!({"type":"message_update","usage":usage,"assistantMessageEvent":delta}));
+    }
+
+    let mut value = serde_json::to_value(event)?;
+    match event {
+        AgentEvent::ToolExecutionUpdate { partial_result, .. } => {
+            value["partialResult"] = json!({"content":tool_content(partial_result)});
+        }
+        AgentEvent::ToolExecutionEnd { result, .. } => {
+            value["result"] = json!({"content":tool_content(result)});
+        }
+        _ => {}
+    }
+    if let Some(message) = value.get_mut("message") {
+        message_to_wire(message, api);
+    }
+    for key in ["messages", "toolResults"] {
+        if let Some(messages) = value.get_mut(key).and_then(Value::as_array_mut) {
+            messages
+                .iter_mut()
+                .for_each(|message| message_to_wire(message, api));
+        }
+    }
+    Ok(value)
 }

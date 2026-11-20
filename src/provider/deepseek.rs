@@ -8,9 +8,7 @@ use tokio_util::sync::CancellationToken;
 use crate::protocol::{AssistantContent, Message, ProviderEvent, StopReason, Usage, now_ms};
 
 use super::sse::SseDecoder;
-use super::{
-    OPENAI_COMPATIBLE, Provider, ProviderError, ProviderRequest, http_error, with_provider_headers,
-};
+use super::{Provider, ProviderError, ProviderRequest, http_error, with_provider_headers};
 
 #[derive(Debug, Clone)]
 pub struct ChatCompletionsProvider {
@@ -291,9 +289,15 @@ impl Provider for ChatCompletionsProvider {
                 self.normalize_tool_ids,
                 system_role,
             ),
-            "stream":true,
-            "stream_options":{"include_usage":true}
+            "stream":true
         });
+        if compat
+            .and_then(|value| value.get("supportsUsageInStreaming"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+        {
+            payload["stream_options"] = json!({"include_usage":true});
+        }
         if let Some(model) = request.model.as_ref().filter(|model| model.max_tokens > 0) {
             let field = compat
                 .and_then(|value| value.get("maxTokensField"))
@@ -336,14 +340,13 @@ impl Provider for ChatCompletionsProvider {
             .client
             .post(format!("{}/chat/completions", self.base_url))
             .json(&payload);
-        if self.provider_name != OPENAI_COMPATIBLE || !self.api_key.is_empty() {
+        if !self.api_key.is_empty() {
             http_request = http_request.header(
                 &self.auth_header,
                 format!("{}{}", self.auth_prefix, self.api_key),
             );
         }
-        let http_request =
-            with_provider_headers(http_request, &self.provider_name, &request.messages);
+        let http_request = with_provider_headers(http_request, &self.provider_name, &request);
         let response = tokio::select! {
             () = cancel.cancelled() => return Err(ProviderError::Aborted),
             response = http_request.send() => response.map_err(|error| ProviderError::Request(error.to_string()))?,
@@ -383,8 +386,13 @@ impl Provider for ChatCompletionsProvider {
                     .unwrap_or(0);
                 usage.cache_read = raw
                     .get("prompt_cache_hit_tokens")
+                    .or_else(|| raw.pointer("/prompt_tokens_details/cached_tokens"))
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
+                usage.reasoning = raw
+                    .pointer("/completion_tokens_details/reasoning_tokens")
+                    .and_then(Value::as_u64);
+                usage.reported_total_tokens = raw["total_tokens"].as_u64().unwrap_or(0);
                 usage.input = raw
                     .get("prompt_cache_miss_tokens")
                     .and_then(Value::as_u64)
@@ -393,6 +401,9 @@ impl Provider for ChatCompletionsProvider {
                     .get("completion_tokens")
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
+                let _ = events.send(ProviderEvent::UsageUpdate {
+                    usage: usage.clone(),
+                });
             }
             let Some(choice) = chunk
                 .get("choices")

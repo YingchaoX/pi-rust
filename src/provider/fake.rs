@@ -66,12 +66,16 @@ impl Provider for FakeProvider {
             for (index, block) in content.iter().enumerate() {
                 match block {
                     crate::protocol::AssistantContent::Text { text } => {
-                        let _ = events.send(ProviderEvent::TextDelta {
+                        let _ = events.send(ProviderEvent::IndexedTextDelta {
+                            index,
+                            thinking: false,
                             delta: text.clone(),
                         });
                     }
                     crate::protocol::AssistantContent::Thinking { thinking, .. } => {
-                        let _ = events.send(ProviderEvent::ThinkingDelta {
+                        let _ = events.send(ProviderEvent::IndexedTextDelta {
+                            index,
+                            thinking: true,
                             delta: thinking.clone(),
                         });
                     }

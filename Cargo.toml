@@ -22,16 +22,27 @@ path = "src/main.rs"
 name = "sync-models"
 path = "src/bin/sync-models.rs"
 
+[features]
+bedrock = ["dep:aws-config", "dep:aws-credential-types", "dep:aws-sdk-bedrockruntime", "dep:aws-smithy-types", "dep:aws-smithy-runtime-api", "dep:aws-types"]
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = true
+
 [dependencies]
 anyhow = "1"
 async-trait = "0.1"
-aws-config = { version = "1", features = ["behavior-version-latest"] }
-aws-credential-types = "1"
-aws-sdk-bedrockruntime = "1"
-aws-smithy-types = "1"
-aws-smithy-runtime-api = "1"
-aws-types = "1"
+aws-config = { version = "1", features = ["behavior-version-latest"], optional = true }
+aws-credential-types = { version = "1", optional = true }
+aws-sdk-bedrockruntime = { version = "1", optional = true }
+aws-smithy-types = { version = "1", optional = true }
+aws-smithy-runtime-api = { version = "1", optional = true }
+aws-types = { version = "1", optional = true }
 bytes = "1"
+base64 = "0.22"
+crossterm = { version = "0.29", default-features = false, features = ["events", "bracketed-paste"] }
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"

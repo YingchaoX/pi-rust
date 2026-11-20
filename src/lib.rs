@@ -1,8 +1,10 @@
 //! A headless Rust implementation of the core Pi agent-harness semantics.
 
 pub mod agent;
+pub mod auth;
 pub mod context;
 pub mod model;
+pub mod model_registry;
 pub mod permission;
 pub mod prompt;
 pub mod protocol;

@@ -17,11 +17,18 @@ pub async fn run_rpc(runtime: Arc<AgentSessionRuntime>) -> Result<()> {
     let writer = Arc::new(Mutex::new(tokio::io::stdout()));
     let mut events = runtime.subscribe();
     let event_writer = writer.clone();
+    let event_runtime = runtime.clone();
     tokio::spawn(async move {
-        while let Ok(event) = events.recv().await {
+        loop {
+            let event = match events.recv().await {
+                Ok(event) => event,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            };
+            let api = event_runtime.model_api().await;
             if write_json(
                 &event_writer,
-                serde_json::to_value(event)
+                crate::protocol::json_event(&event, Some(&api))
                     .unwrap_or_else(|error| json!({"type":"error","message":error.to_string()})),
             )
             .await
@@ -51,6 +58,30 @@ pub async fn run_rpc(runtime: Arc<AgentSessionRuntime>) -> Result<()> {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
+        if kind == "prompt" && !runtime.snapshot().await?.is_streaming {
+            match reject_images(&command).and_then(|()| required_string(&command, "message")) {
+                Ok(message) => {
+                    let (acknowledged, ack) = tokio::sync::oneshot::channel();
+                    let message = message.to_owned();
+                    let writer = writer.clone();
+                    let runtime = runtime.clone();
+                    tokio::spawn(async move {
+                        let admitted = async {
+                            let result = write_json(
+                                &writer,
+                                success(id, "prompt", json!({"disposition":"started"})),
+                            )
+                            .await;
+                            let _ = acknowledged.send(result);
+                        };
+                        let _ = runtime.prompt_with_admission(message, admitted).await;
+                    });
+                    ack.await??;
+                }
+                Err(error) => write_json(&writer, failure(id, &kind, error.to_string())).await?,
+            }
+            continue;
+        }
         match handle_command(runtime.clone(), &kind, &command).await {
             Ok(Some(data)) => write_json(&writer, success(id, &kind, data)).await?,
             Ok(None) => write_json(&writer, success(id, &kind, Value::Null)).await?,
@@ -70,38 +101,32 @@ async fn handle_command(
         "prompt" => {
             reject_images(command)?;
             let message = required_string(command, "message")?.to_owned();
-            if runtime.snapshot().await?.is_streaming {
-                return match command.get("streamingBehavior").and_then(Value::as_str) {
-                    Some("steer") => {
-                        runtime.steer(message).await?;
-                        Ok(None)
-                    }
-                    Some("followUp") => {
-                        runtime.follow_up(message).await?;
-                        Ok(None)
-                    }
-                    _ => Err(RuntimeError::Busy),
-                };
+            match command.get("streamingBehavior").and_then(Value::as_str) {
+                Some("steer") => runtime.steer(message).await?,
+                Some("followUp") => runtime.follow_up(message).await?,
+                _ => return Err(RuntimeError::Busy),
             }
-            tokio::spawn(async move {
-                let _ = runtime.prompt(message).await;
-            });
-            Ok(None)
+            Ok(Some(json!({"disposition":"queued"})))
         }
         "steer" => {
             reject_images(command)?;
             runtime.steer(required_string(command, "message")?).await?;
-            Ok(None)
+            Ok(Some(json!({"disposition":"queued"})))
         }
         "follow_up" => {
             reject_images(command)?;
             runtime
                 .follow_up(required_string(command, "message")?)
                 .await?;
-            Ok(None)
+            Ok(Some(json!({"disposition":"queued"})))
+        }
+        "clear_queue" => {
+            let (steering, follow_up) = runtime.clear_queue().await;
+            Ok(Some(json!({"steering":steering,"followUp":follow_up})))
         }
         "abort" => {
             runtime.abort().await;
+            runtime.wait_for_idle().await;
             Ok(None)
         }
         "new_session" => {
@@ -118,7 +143,17 @@ async fn handle_command(
         "get_state" => Ok(Some(
             serde_json::to_value(runtime.snapshot().await?).expect("state serialization"),
         )),
-        "get_messages" => Ok(Some(json!({"messages":runtime.messages().await?}))),
+        "get_messages" => {
+            let api = runtime.model_api().await;
+            let messages = runtime
+                .transcript()
+                .await?
+                .iter()
+                .map(|message| crate::protocol::wire_message(message, Some(&api)))
+                .collect::<Result<Vec<_>, _>>()
+                .expect("message serialization");
+            Ok(Some(json!({"messages": messages})))
+        }
         "set_model" => {
             let model = runtime
                 .set_model(
@@ -132,7 +167,7 @@ async fn handle_command(
         }
         "cycle_model" => {
             let current = runtime.snapshot().await?.model;
-            let models = runtime.rpc_available_models().await;
+            let models = runtime.selectable_models().await;
             let index = models
                 .iter()
                 .position(|model| model.provider == current.provider && model.id == current.id)
@@ -146,7 +181,7 @@ async fn handle_command(
                 json!({"model":next,"thinkingLevel":thinking,"isScoped":false}),
             ))
         }
-        "get_available_models" => Ok(Some(json!({"models":runtime.rpc_available_models().await}))),
+        "get_available_models" => Ok(Some(json!({"models":runtime.selectable_models().await}))),
         "set_thinking_level" => {
             runtime
                 .set_thinking_level(parse_thinking(command.get("level"))?)
@@ -267,6 +302,22 @@ async fn handle_command(
             let (entries, leaf) = runtime.entries().await?;
             Ok(Some(json!({"tree":build_tree(&entries),"leafId":leaf})))
         }
+        "navigate_tree" => {
+            let summarize = command
+                .get("summarize")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let instructions = summarize.then(|| {
+                command
+                    .get("customInstructions")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+            });
+            runtime
+                .navigate_tree(required_string(command, "entryId")?, instructions)
+                .await?;
+            Ok(Some(json!({"cancelled":false})))
+        }
         "get_fork_messages" => {
             let (entries, _) = runtime.entries().await?;
             let messages = entries.iter().filter_map(|entry| match &entry.payload {
@@ -348,9 +399,12 @@ async fn handle_command(
             ))
         }
         "get_commands" => Ok(Some(json!({"commands":[]}))),
-        "export_html" => Err(RuntimeError::Unsupported(
-            "export_html is outside the P0 headless scope".into(),
-        )),
+        "export_html" => {
+            let path = runtime
+                .export_html(command.get("outputPath").and_then(Value::as_str))
+                .await?;
+            Ok(Some(json!({"path":path})))
+        }
         _ => Err(RuntimeError::Unsupported(format!(
             "unknown command: {kind}"
         ))),

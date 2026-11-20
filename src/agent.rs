@@ -102,6 +102,13 @@ pub enum RunError {
     MaxTurns,
 }
 
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum StreamBlock {
+    Text(Option<usize>),
+    Thinking(Option<usize>),
+    Tool(usize),
+}
+
 pub struct Harness {
     provider: Arc<dyn Provider>,
     session: Arc<dyn SessionStore>,
@@ -166,29 +173,54 @@ impl Harness {
     }
 
     pub async fn abort(&self) {
-        let had_work = self.is_running()
-            || !self.steer_queue.lock().await.is_empty()
-            || !self.follow_up_queue.lock().await.is_empty();
         if let Some(cancel) = self.cancel.lock().await.as_ref() {
             cancel.cancel();
         }
-        self.steer_queue.lock().await.clear();
-        self.follow_up_queue.lock().await.clear();
-        if had_work {
-            self.emit_queue_update().await;
-        }
+    }
+
+    pub async fn clear_queue(&self) -> (Vec<String>, Vec<String>) {
+        let mut steering = self.steer_queue.lock().await;
+        let mut follow_up = self.follow_up_queue.lock().await;
+        let removed = (
+            steering
+                .drain(..)
+                .map(|message| Self::queued_text(&message))
+                .collect(),
+            follow_up
+                .drain(..)
+                .map(|message| Self::queued_text(&message))
+                .collect(),
+        );
+        drop(follow_up);
+        drop(steering);
+        self.emit_queue_update().await;
+        removed
     }
 
     pub async fn prompt(&self, text: impl Into<String>) -> Result<Vec<Message>, RunError> {
+        self.prompt_with_admission(text, std::future::ready(()))
+            .await
+    }
+
+    pub async fn prompt_with_admission(
+        &self,
+        text: impl Into<String>,
+        admitted: impl Future<Output = ()>,
+    ) -> Result<Vec<Message>, RunError> {
+        let mut active = self.cancel.lock().await;
         if self.running.swap(true, Ordering::AcqRel) {
             return Err(RunError::Busy);
         }
         let cancel = CancellationToken::new();
-        *self.cancel.lock().await = Some(cancel.clone());
-        let result = self.run(Message::user(text), cancel).await;
+        *active = Some(cancel.clone());
+        drop(active);
+        admitted.await;
+        let result = self.run(Message::user(text), cancel.clone()).await;
         *self.cancel.lock().await = None;
         self.running.store(false, Ordering::Release);
-        self.emit(AgentEvent::AgentSettled);
+        self.emit(AgentEvent::AgentSettled {
+            aborted: cancel.is_cancelled(),
+        });
         self.idle.notify_waiters();
         result
     }
@@ -199,8 +231,12 @@ impl Harness {
     }
 
     pub async fn wait_for_idle(&self) {
-        while self.is_running() {
-            self.idle.notified().await;
+        loop {
+            let idle = self.idle.notified();
+            if !self.is_running() {
+                break;
+            }
+            idle.await;
         }
     }
 
@@ -222,6 +258,34 @@ impl Harness {
     ) -> Result<Vec<Message>, RunError> {
         let mut new_messages = vec![prompt.clone()];
         self.emit(AgentEvent::AgentStart);
+        if let Some(model) = &self.config.model {
+            let branch = self.session.branch().await?;
+            let saved_model = branch.iter().rev().find_map(|entry| match &entry.payload {
+                SessionPayload::ModelChange { provider, model_id } => Some((provider, model_id)),
+                _ => None,
+            });
+            if saved_model != Some((&model.provider, &model.id)) {
+                self.append_payload(SessionPayload::ModelChange {
+                    provider: model.provider.clone(),
+                    model_id: model.id.clone(),
+                })
+                .await?;
+            }
+            let saved_thinking = branch
+                .iter()
+                .rev()
+                .find_map(|entry| match entry.payload {
+                    SessionPayload::ThinkingLevelChange { thinking_level } => Some(thinking_level),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            if saved_thinking != self.config.thinking_level {
+                self.append_payload(SessionPayload::ThinkingLevelChange {
+                    thinking_level: self.config.thinking_level,
+                })
+                .await?;
+            }
+        }
         self.emit(AgentEvent::TurnStart);
         self.emit(AgentEvent::MessageStart {
             message: prompt.clone(),
@@ -368,7 +432,13 @@ impl Harness {
                 tool_results: tool_results.clone(),
             });
 
+            if cancel.is_cancelled() {
+                break;
+            }
             self.maybe_compact(cancel.clone()).await?;
+            if cancel.is_cancelled() {
+                break;
+            }
             pending = self.drain_queue(true).await;
             if (!tool_results.is_empty() && !terminate) || !pending.is_empty() {
                 continue;
@@ -414,22 +484,43 @@ impl Harness {
             error_message: None,
         };
         let mut started = false;
+        let mut indices = std::collections::HashMap::new();
         loop {
             tokio::select! {
                 result = &mut future => {
-                    while let Ok(update) = rx.try_recv() { self.apply_provider_event(&mut partial, &update, &mut started); }
+                    while let Ok(update) = rx.try_recv() { self.apply_provider_event(&mut partial, &update, &mut started, &mut indices); }
                     return result.map(|mut message| {
-                        if let (Some(model), Message::Assistant { usage, .. }) = (&self.config.model, &mut message) {
-                            usage.cost.input = model.cost.input * usage.input as f64 / 1_000_000.0;
-                            usage.cost.output = model.cost.output * usage.output as f64 / 1_000_000.0;
-                            usage.cost.cache_read = model.cost.cache_read * usage.cache_read as f64 / 1_000_000.0;
-                            usage.cost.cache_write = model.cost.cache_write * usage.cache_write as f64 / 1_000_000.0;
-                            usage.cost.total = usage.cost.input + usage.cost.output + usage.cost.cache_read + usage.cost.cache_write;
+                        if let Message::Assistant { content, usage, .. } = &mut message {
+                            self.estimate_usage_cost(usage);
+                            let streamed = partial.assistant_content().unwrap_or_default();
+                            let mut remaining = std::mem::take(content);
+                            for (index, block) in streamed.iter().enumerate() {
+                                let position = remaining.iter().position(|candidate| match (block, candidate) {
+                                    (AssistantContent::ToolCall { id, .. }, AssistantContent::ToolCall { id: other, .. }) => id == other,
+                                    (AssistantContent::Text { text }, AssistantContent::Text { text: other }) => other.starts_with(text),
+                                    (AssistantContent::Thinking { thinking, .. }, AssistantContent::Thinking { thinking: other, .. }) => other.starts_with(thinking),
+                                    _ => false,
+                                });
+                                let block = position.map_or_else(|| block.clone(), |position| remaining.remove(position));
+                                let update = match &block {
+                                    AssistantContent::Text { text } => ProviderEvent::TextEnd { content: text.clone() },
+                                    AssistantContent::Thinking { thinking, .. } => ProviderEvent::ThinkingEnd { content: thinking.clone() },
+                                    AssistantContent::ToolCall { .. } => ProviderEvent::ToolCallEnd { tool_call: block.clone() },
+                                };
+                                content.push(block);
+                                self.emit(AgentEvent::MessageUpdate {
+                                    usage: usage.clone(), update, content_index: index,
+                                });
+                            }
+                            content.extend(remaining);
+                        }
+                        if !started {
+                            self.emit(AgentEvent::MessageStart { message: message.clone() });
                         }
                         message
                     });
                 }
-                Some(update) = rx.recv() => self.apply_provider_event(&mut partial, &update, &mut started),
+                Some(update) = rx.recv() => self.apply_provider_event(&mut partial, &update, &mut started, &mut indices),
             }
         }
     }
@@ -501,50 +592,134 @@ impl Harness {
         partial: &mut Message,
         update: &ProviderEvent,
         started: &mut bool,
+        indices: &mut std::collections::HashMap<StreamBlock, usize>,
     ) {
+        if let ProviderEvent::UsageUpdate { usage } = update {
+            if let Message::Assistant { usage: current, .. } = partial {
+                *current = usage.clone();
+                self.estimate_usage_cost(current);
+            }
+            return;
+        }
         if !*started {
             self.emit(AgentEvent::MessageStart {
                 message: partial.clone(),
             });
             *started = true;
         }
-        if let Message::Assistant { content, .. } = partial {
-            match update {
-                ProviderEvent::Start => {}
-                ProviderEvent::TextDelta { delta } => match content.last_mut() {
-                    Some(AssistantContent::Text { text }) => text.push_str(delta),
-                    _ => content.push(AssistantContent::Text {
-                        text: delta.clone(),
-                    }),
-                },
-                ProviderEvent::ThinkingDelta { delta } => match content.last_mut() {
-                    Some(AssistantContent::Thinking { thinking, .. }) => thinking.push_str(delta),
-                    _ => content.push(AssistantContent::Thinking {
-                        thinking: delta.clone(),
-                        signature: None,
-                        redacted: false,
-                    }),
-                },
-                ProviderEvent::ToolCallStart { id, name, .. } => {
-                    content.push(AssistantContent::ToolCall {
-                        id: id.clone(),
-                        name: name.clone(),
-                        arguments: Value::Null,
-                        thought_signature: None,
-                    })
-                }
-                ProviderEvent::ToolCallDelta { delta, .. } => {
-                    if let Some(AssistantContent::ToolCall { arguments, .. }) = content.last_mut() {
-                        *arguments = serde_json::from_str(delta)
-                            .unwrap_or_else(|_| Value::String(delta.clone()));
-                    }
+        let (block, update) = match update {
+            ProviderEvent::TextDelta { .. } => (StreamBlock::Text(None), update.clone()),
+            ProviderEvent::ThinkingDelta { .. } => (StreamBlock::Thinking(None), update.clone()),
+            ProviderEvent::IndexedTextDelta {
+                index,
+                delta,
+                thinking,
+            } => {
+                if *thinking {
+                    (
+                        StreamBlock::Thinking(Some(*index)),
+                        ProviderEvent::ThinkingDelta {
+                            delta: delta.clone(),
+                        },
+                    )
+                } else {
+                    (
+                        StreamBlock::Text(Some(*index)),
+                        ProviderEvent::TextDelta {
+                            delta: delta.clone(),
+                        },
+                    )
                 }
             }
+            ProviderEvent::ToolCallStart { index, .. }
+            | ProviderEvent::ToolCallDelta { index, .. } => {
+                (StreamBlock::Tool(*index), update.clone())
+            }
+            _ => return,
+        };
+        let Message::Assistant { content, usage, .. } = partial else {
+            return;
+        };
+        let mut start = None;
+        let content_index = match update {
+            ProviderEvent::ToolCallStart {
+                ref id, ref name, ..
+            } => {
+                let index = content.len();
+                indices.insert(block, index);
+                content.push(AssistantContent::ToolCall {
+                    id: id.clone(),
+                    name: name.clone(),
+                    arguments: Value::Null,
+                    thought_signature: None,
+                });
+                index
+            }
+            ProviderEvent::ToolCallDelta { ref delta, .. } => {
+                let Some(&index) = indices.get(&block) else {
+                    return;
+                };
+                if let AssistantContent::ToolCall { arguments, .. } = &mut content[index] {
+                    match arguments {
+                        Value::String(raw) => raw.push_str(delta),
+                        _ => *arguments = Value::String(delta.clone()),
+                    }
+                }
+                index
+            }
+            ProviderEvent::TextDelta { ref delta } | ProviderEvent::ThinkingDelta { ref delta } => {
+                let index = *indices.entry(block).or_insert_with(|| {
+                    let index = content.len();
+                    if matches!(block, StreamBlock::Thinking(_)) {
+                        start = Some(ProviderEvent::ThinkingStart);
+                        content.push(AssistantContent::Thinking {
+                            thinking: String::new(),
+                            signature: None,
+                            redacted: false,
+                        });
+                    } else {
+                        start = Some(ProviderEvent::TextStart);
+                        content.push(AssistantContent::Text {
+                            text: String::new(),
+                        });
+                    }
+                    index
+                });
+                match &mut content[index] {
+                    AssistantContent::Text { text }
+                    | AssistantContent::Thinking { thinking: text, .. } => text.push_str(delta),
+                    AssistantContent::ToolCall { .. } => {}
+                }
+                index
+            }
+            _ => return,
+        };
+        if let Some(update) = start {
+            self.emit(AgentEvent::MessageUpdate {
+                usage: usage.clone(),
+                update,
+                content_index,
+            });
         }
         self.emit(AgentEvent::MessageUpdate {
-            message: partial.clone(),
-            update: update.clone(),
+            usage: usage.clone(),
+            update,
+            content_index,
         });
+    }
+
+    fn estimate_usage_cost(&self, usage: &mut Usage) {
+        if let Some(model) = &self.config.model {
+            usage.cost.input = model.cost.input * usage.input as f64 / 1_000_000.0;
+            usage.cost.output = model.cost.output * usage.output as f64 / 1_000_000.0;
+            usage.cost.cache_read = model.cost.cache_read * usage.cache_read as f64 / 1_000_000.0;
+            usage.cost.cache_write =
+                model.cost.cache_write * usage.cache_write as f64 / 1_000_000.0;
+            usage.cost.total = usage.cost.input
+                + usage.cost.output
+                + usage.cost.cache_read
+                + usage.cost.cache_write;
+        }
     }
 
     async fn execute_calls(
@@ -616,7 +791,7 @@ impl Harness {
             loop {
                 tokio::select! {
                     result = &mut future => break match result { Ok(output) => output, Err(error) => ToolOutput::error(error.to_string()) },
-                    Some(partial_result) = rx.recv() => self.emit(AgentEvent::ToolExecutionUpdate { tool_call_id: id.clone(), tool_name: name.clone(), partial_result }),
+                    Some(partial_result) = rx.recv() => self.emit(AgentEvent::ToolExecutionUpdate { tool_call_id: id.clone(), tool_name: name.clone(), args: args.clone(), partial_result }),
                 }
             }
         } else {
@@ -677,6 +852,19 @@ impl Harness {
         }
         let _ = self.compact_context(cancel, None, "threshold").await?;
         Ok(())
+    }
+
+    pub(crate) async fn summarize_branch(
+        &self,
+        messages: &[Message],
+        instructions: &str,
+    ) -> Result<(String, Usage), RunError> {
+        let mut prompt = summarization_prompt(messages);
+        if !instructions.is_empty() {
+            prompt.push_str("\n\nAdditional instructions:\n");
+            prompt.push_str(instructions);
+        }
+        self.call_summarizer(prompt, CancellationToken::new()).await
     }
 
     pub async fn compact(
@@ -874,8 +1062,8 @@ impl Harness {
         Ok(entry)
     }
 
-    async fn emit_queue_update(&self) {
-        let message_text = |message: &Message| match message {
+    fn queued_text(message: &Message) -> String {
+        match message {
             Message::User { content, .. } => content
                 .iter()
                 .map(|block| match block {
@@ -884,21 +1072,24 @@ impl Harness {
                 .collect::<Vec<_>>()
                 .join("\n"),
             _ => String::new(),
-        };
+        }
+    }
+
+    async fn emit_queue_update(&self) {
         self.emit(AgentEvent::QueueUpdate {
             steering: self
                 .steer_queue
                 .lock()
                 .await
                 .iter()
-                .map(message_text)
+                .map(Self::queued_text)
                 .collect(),
             follow_up: self
                 .follow_up_queue
                 .lock()
                 .await
                 .iter()
-                .map(message_text)
+                .map(Self::queued_text)
                 .collect(),
         });
     }

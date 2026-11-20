@@ -155,7 +155,7 @@ impl Provider for AnthropicProvider {
             )
             .header("anthropic-version", "2023-06-01")
             .json(&payload);
-        http_request = with_provider_headers(http_request, &self.provider_name, &request.messages);
+        http_request = with_provider_headers(http_request, &self.provider_name, &request);
         if self.api_key.contains("sk-ant-oat") {
             http_request = http_request
                 .header("anthropic-beta", "claude-code-20250219,oauth-2025-04-20")
@@ -195,7 +195,21 @@ impl Provider for AnthropicProvider {
                     usage.input = event
                         .pointer("/message/usage/input_tokens")
                         .and_then(Value::as_u64)
-                        .unwrap_or(0)
+                        .unwrap_or(0);
+                    usage.cache_read = event
+                        .pointer("/message/usage/cache_read_input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    usage.cache_write = event
+                        .pointer("/message/usage/cache_creation_input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    usage.cache_write_1h = event
+                        .pointer("/message/usage/cache_creation/ephemeral_1h_input_tokens")
+                        .and_then(Value::as_u64);
+                    let _ = events.send(ProviderEvent::UsageUpdate {
+                        usage: usage.clone(),
+                    });
                 }
                 "content_block_start" => {
                     let index = event
@@ -277,7 +291,9 @@ impl Provider for AnthropicProvider {
                                 {
                                     text.push_str(value);
                                 }
-                                let _ = events.send(ProviderEvent::TextDelta {
+                                let _ = events.send(ProviderEvent::IndexedTextDelta {
+                                    index,
+                                    thinking: false,
                                     delta: value.into(),
                                 });
                             }
@@ -289,7 +305,9 @@ impl Provider for AnthropicProvider {
                                 {
                                     thinking.push_str(value);
                                 }
-                                let _ = events.send(ProviderEvent::ThinkingDelta {
+                                let _ = events.send(ProviderEvent::IndexedTextDelta {
+                                    index,
+                                    thinking: true,
                                     delta: value.into(),
                                 });
                             }

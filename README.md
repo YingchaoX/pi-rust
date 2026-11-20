@@ -6,7 +6,7 @@
 
 An independent Rust implementation of the [Pi agent](https://github.com/earendil-works/pi). This project uses Pi as its compatibility baseline and aims to keep the coding-agent harness aligned with Pi's features, wire formats, runtime behavior, and user-facing semantics while implementing them in Rust.
 
-> This is a learning project, not an official Pi distribution or a loose Pi-inspired rewrite. Compatibility with the upstream Pi agent is the goal. The current P0 milestone focuses on the headless harness boundary and does not yet include Pi's TUI.
+> This independent implementation uses Pi v1.5.2 as the reference for the terminal workflow, headless protocol, and session behavior described here.
 
 ## Compatibility goal
 
@@ -21,7 +21,9 @@ The project is being aligned incrementally:
 | Pi v3 sessions and context compaction | P0 aligned |
 | Model catalog, thinking levels, and text providers | P0 aligned |
 | Core coding tools | P0 aligned; auxiliary tools are opt-in |
-| TUI, images, skills, extensions, and interactive OAuth | Planned after P0 |
+| Interactive terminal | Rust editor with streaming output, history, and session navigation |
+| Interactive OAuth | OpenAI Codex device-code login and refresh |
+| Images, skills, extensions, and MCP | Outside the current scope |
 
 Compatibility gaps are treated as work to be completed, not intentional product differences, unless this README explicitly says otherwise.
 
@@ -35,7 +37,7 @@ Compatibility gaps are treated as work to be completed, not intentional product 
 - `read`, `bash`, `edit`, and `write` coding tools, with optional `grep`, `find`, and `ls`
 - Isolated user state by default, plus explicit interoperability with an existing Pi agent directory
 
-P0 intentionally excludes the TUI, image execution, interactive OAuth login/refresh, Vertex ADC, skills, extensions, packages, prompt templates, and themes. Unsupported RPC operations return explicit errors instead of silently succeeding.
+Image execution, Vertex ADC, skills, extensions, MCP, packages, prompt templates, and themes are outside the current scope.
 
 ## Install
 
@@ -55,9 +57,11 @@ Each release includes `SHA256SUMS`. To build locally, install Rust 1.94.1 or new
 ```bash
 git clone https://github.com/YingchaoX/pi-rust.git
 cd pi-rust
-cargo build --release --locked
+cargo build --release --locked --bin pi-rust
 ./target/release/pi-rust --help
 ```
+
+The default release is a size-optimized single executable. Build with `--features bedrock` to include the AWS SDK and Bedrock provider.
 
 ## Quick start
 
@@ -134,6 +138,8 @@ export PI_CODING_AGENT_DIR="$HOME/.pi/agent"
 ```
 
 Sessions are grouped by working directory under `sessions/`. New sessions use Pi v3 headers, UUIDv7 IDs, ISO timestamps, and camelCase wire fields. Headerless legacy pi-rust sessions remain readable but are never rewritten in place.
+
+Use `--continue` for the most recent session in the current directory, `--resume` to choose a session, or `--session <path|id>` to open a file or unique ID prefix. `--fork <path|id>` copies the active path into a new session for the current directory. When a stored working directory is missing, the terminal offers Continue, Fork, and Cancel. Headless startup and RPC report the missing path.
 
 Settings are recursively merged with this precedence:
 

@@ -262,14 +262,22 @@ impl Provider for GoogleProvider {
                     call_index += 1;
                 } else if let Some(text) = part.get("text").and_then(Value::as_str) {
                     if part.get("thought").and_then(Value::as_bool) == Some(true) {
-                        let _ = events.send(ProviderEvent::ThinkingDelta { delta: text.into() });
+                        let _ = events.send(ProviderEvent::IndexedTextDelta {
+                            index: content.len(),
+                            delta: text.into(),
+                            thinking: true,
+                        });
                         content.push(AssistantContent::Thinking {
                             thinking: text.into(),
                             signature,
                             redacted: false,
                         });
                     } else {
-                        let _ = events.send(ProviderEvent::TextDelta { delta: text.into() });
+                        let _ = events.send(ProviderEvent::IndexedTextDelta {
+                            index: content.len(),
+                            delta: text.into(),
+                            thinking: false,
+                        });
                         content.push(AssistantContent::Text { text: text.into() });
                     }
                 }

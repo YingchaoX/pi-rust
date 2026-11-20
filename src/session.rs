@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
@@ -119,6 +119,11 @@ impl Serialize for SessionEntry {
     {
         let mut value = match &self.payload {
             SessionPayload::Unknown { raw } => raw.clone(),
+            SessionPayload::Message { message } => serde_json::json!({
+                "type": "message",
+                "message": crate::protocol::wire_message(message, None)
+                    .map_err(serde::ser::Error::custom)?,
+            }),
             payload => serde_json::to_value(payload).map_err(serde::ser::Error::custom)?,
         };
         let object = value
@@ -140,6 +145,8 @@ pub enum SessionError {
     Io(#[from] std::io::Error),
     #[error("invalid session JSONL: {0}")]
     Invalid(String),
+    #[error("Session cwd does not exist: {0}")]
+    MissingCwd(String),
 }
 
 #[async_trait]
@@ -157,24 +164,11 @@ pub trait SessionStore: Send + Sync {
 
     async fn branch(&self) -> Result<Vec<SessionEntry>, SessionError> {
         let entries = self.entries().await?;
-        let map: HashMap<_, _> = entries
-            .iter()
-            .map(|entry| (entry.id.clone(), entry))
-            .collect();
-        let mut cursor = self
+        let leaf = self
             .leaf()
             .await?
             .or_else(|| entries.last().map(|entry| entry.id.clone()));
-        let mut branch = Vec::new();
-        while let Some(id) = cursor {
-            let entry = map
-                .get(&id)
-                .ok_or_else(|| SessionError::Invalid(format!("missing entry {id}")))?;
-            branch.push((*entry).clone());
-            cursor = entry.parent_id.clone();
-        }
-        branch.reverse();
-        Ok(branch)
+        branch_at(&entries, leaf.as_deref())
     }
 
     async fn build_context(&self) -> Result<Vec<Message>, SessionError> {
@@ -367,6 +361,75 @@ impl SessionStore for MemorySession {
 }
 
 #[derive(Debug)]
+pub struct SavedSession {
+    pub path: PathBuf,
+    pub header: SessionHeader,
+    pub modified: std::time::SystemTime,
+}
+
+pub async fn saved_sessions(root: &Path) -> Result<Vec<SavedSession>, SessionError> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut directories = vec![root.to_path_buf()];
+    let mut sessions = Vec::new();
+    while let Some(directory) = directories.pop() {
+        let mut entries = match tokio::fs::read_dir(directory).await {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        while let Some(entry) = entries.next_entry().await? {
+            let kind = entry.file_type().await?;
+            let path = entry.path();
+            if kind.is_dir() {
+                directories.push(path);
+            } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "jsonl") {
+                let file = tokio::fs::File::open(&path).await?;
+                let modified = file.metadata().await?.modified()?;
+                let Some(line) = BufReader::new(file).lines().next_line().await? else {
+                    continue;
+                };
+                if let Ok(header) = serde_json::from_str::<SessionHeader>(&line)
+                    && header.kind == "session"
+                {
+                    sessions.push(SavedSession {
+                        path,
+                        header,
+                        modified,
+                    });
+                }
+            }
+        }
+    }
+    sessions.sort_by(|a, b| {
+        b.modified
+            .cmp(&a.modified)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    Ok(sessions)
+}
+
+pub async fn resolve_session(
+    selector: &Path,
+    sessions: &[SavedSession],
+) -> Result<PathBuf, SessionError> {
+    if tokio::fs::try_exists(selector).await? {
+        return Ok(tokio::fs::canonicalize(selector).await?);
+    }
+    let id = selector.to_string_lossy();
+    if let Some(session) = sessions.iter().find(|session| session.header.id == id) {
+        return Ok(session.path.clone());
+    }
+    let mut matches = sessions
+        .iter()
+        .filter(|session| session.header.id.starts_with(id.as_ref()));
+    match (matches.next(), matches.next()) {
+        (Some(session), None) => Ok(session.path.clone()),
+        (Some(_), Some(_)) => Err(SessionError::Invalid(format!("ambiguous session ID: {id}"))),
+        _ => Err(SessionError::Invalid(format!("session not found: {id}"))),
+    }
+}
+
+#[derive(Debug)]
 pub struct JsonlSession {
     path: PathBuf,
     header: SessionHeader,
@@ -420,6 +483,49 @@ impl JsonlSession {
             leaf: Mutex::new(leaf),
             legacy_read_only,
         })
+    }
+
+    pub async fn check_cwd(&self) -> Result<(), SessionError> {
+        if !self.header.cwd.is_empty() && !tokio::fs::try_exists(&self.header.cwd).await? {
+            return Err(SessionError::MissingCwd(self.header.cwd.clone()));
+        }
+        Ok(())
+    }
+
+    /// Fork the active path into a new Pi v3 session with its own identity.
+    pub async fn fork_to(&self, destination: &Path, cwd: &Path) -> Result<(), SessionError> {
+        Self::write_fork(destination, cwd, Some(&self.path), &self.branch().await?).await
+    }
+
+    pub(crate) async fn write_fork(
+        destination: &Path,
+        cwd: &Path,
+        source: Option<&Path>,
+        branch: &[SessionEntry],
+    ) -> Result<(), SessionError> {
+        let header =
+            SessionHeader::new(cwd, source.map(|path| path.to_string_lossy().into_owned()));
+        let mut jsonl = serde_json::to_string(&header)
+            .map_err(|error| SessionError::Invalid(error.to_string()))?;
+        jsonl.push('\n');
+        for entry in branch {
+            jsonl.push_str(
+                &serde_json::to_string(entry)
+                    .map_err(|error| SessionError::Invalid(error.to_string()))?,
+            );
+            jsonl.push('\n');
+        }
+        if let Some(parent) = destination.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(destination)
+            .await?;
+        file.write_all(jsonl.as_bytes()).await?;
+        file.flush().await?;
+        Ok(())
     }
 
     async fn ensure_header(&self) -> Result<(), SessionError> {
@@ -499,6 +605,31 @@ impl SessionStore for JsonlSession {
     }
 }
 
+pub(crate) fn branch_at(
+    entries: &[SessionEntry],
+    leaf: Option<&str>,
+) -> Result<Vec<SessionEntry>, SessionError> {
+    let map: HashMap<_, _> = entries
+        .iter()
+        .map(|entry| (entry.id.as_str(), entry))
+        .collect();
+    let mut cursor = leaf;
+    let mut branch = Vec::new();
+    let mut visited = HashSet::new();
+    while let Some(id) = cursor {
+        if !visited.insert(id) {
+            return Err(SessionError::Invalid(format!("parent cycle at entry {id}")));
+        }
+        let entry = map
+            .get(id)
+            .ok_or_else(|| SessionError::Invalid(format!("missing entry {id}")))?;
+        branch.push((*entry).clone());
+        cursor = entry.parent_id.as_deref();
+    }
+    branch.reverse();
+    Ok(branch)
+}
+
 fn validate_leaf(entries: &[SessionEntry], id: Option<&str>) -> Result<(), SessionError> {
     if let Some(id) = id
         && !entries.iter().any(|entry| entry.id == id)
@@ -550,7 +681,16 @@ fn parse_entry(mut value: Value, line: usize) -> Result<SessionEntry, SessionErr
         .get("type")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    if !KNOWN.contains(&kind) {
+    let unsupported_message = kind == "message"
+        && match value.pointer("/message/role").and_then(Value::as_str) {
+            Some("assistant" | "toolResult" | "bashExecution" | "compactionSummary") => false,
+            Some("user") => value
+                .pointer("/message/content")
+                .and_then(Value::as_array)
+                .is_some_and(|blocks| blocks.iter().any(|block| block["type"] != "text")),
+            _ => true,
+        };
+    if unsupported_message || !KNOWN.contains(&kind) {
         let id = value
             .get("id")
             .and_then(Value::as_str)

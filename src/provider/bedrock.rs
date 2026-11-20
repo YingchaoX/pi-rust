@@ -324,7 +324,9 @@ impl Provider for BedrockProvider {
                             {
                                 text.push_str(delta);
                             }
-                            let _ = events.send(ProviderEvent::TextDelta {
+                            let _ = events.send(ProviderEvent::IndexedTextDelta {
+                                index,
+                                thinking: false,
                                 delta: delta.clone(),
                             });
                         }
@@ -347,7 +349,9 @@ impl Provider for BedrockProvider {
                                 {
                                     thinking.push_str(text);
                                 }
-                                let _ = events.send(ProviderEvent::ThinkingDelta {
+                                let _ = events.send(ProviderEvent::IndexedTextDelta {
+                                    index,
+                                    thinking: true,
                                     delta: text.clone(),
                                 });
                             }

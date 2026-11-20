@@ -7,7 +7,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::agent::{HarnessConfig, QueueMode};
 use crate::context::CompactionSettings;
-use crate::model::{Model, ModelCost, ThinkingLevel, all_models, find_model};
+use crate::model::{Model, ModelCost, ThinkingLevel};
+use crate::model_registry::ModelRegistry;
 use crate::permission::AllowAllPolicy;
 use crate::protocol::{AgentEvent, Message};
 use crate::provider::{OPENAI_COMPATIBLE, ProviderConfigError, create_provider, provider_info};
@@ -16,6 +17,7 @@ use crate::settings::Settings;
 use crate::tools::ToolError;
 use crate::tools::ToolRegistry;
 use crate::{Harness, RunError};
+use tokio::io::AsyncWriteExt;
 
 #[derive(Clone)]
 pub struct RuntimeConfig {
@@ -24,31 +26,39 @@ pub struct RuntimeConfig {
     pub system_prompt: String,
     pub provider: String,
     pub model: Option<String>,
+    pub registry: ModelRegistry,
+    pub thinking: Option<ThinkingLevel>,
+    pub model_explicit: bool,
     pub base_url: Option<String>,
     pub max_turns: Option<usize>,
     pub session: Option<PathBuf>,
     pub ephemeral: bool,
+    pub allow_missing_session_cwd: bool,
     pub settings: Settings,
     pub tools: ToolRegistry,
 }
 
 impl RuntimeConfig {
     fn base_url_for(&self, provider: &str) -> Option<&str> {
-        self.base_url.as_deref().or_else(|| {
-            if self.settings.default_provider.as_deref() == Some(provider) {
-                self.settings.default_base_url.as_deref()
-            } else {
-                None
-            }
-        })
+        (self.provider == provider)
+            .then_some(self.base_url.as_deref())
+            .flatten()
+            .or_else(|| {
+                if self.settings.default_provider.as_deref() == Some(provider) {
+                    self.settings.default_base_url.as_deref()
+                } else {
+                    None
+                }
+            })
     }
 
     fn session_model(&self, provider: &str, model: &str) -> Option<Model> {
-        if self.provider == OPENAI_COMPATIBLE {
-            return (provider == OPENAI_COMPATIBLE && !model.trim().is_empty())
-                .then(|| compatible_model(model, self.base_url_for(provider)));
-        }
-        find_model(provider, model).cloned()
+        self.registry.get(provider, model).cloned().or_else(|| {
+            (self.provider == OPENAI_COMPATIBLE
+                && provider == OPENAI_COMPATIBLE
+                && !model.trim().is_empty())
+            .then(|| compatible_model(model, self.base_url_for(provider)))
+        })
     }
 }
 
@@ -118,7 +128,9 @@ impl AgentSessionRuntime {
         for entry in session.branch().await? {
             match entry.payload {
                 SessionPayload::ModelChange { provider, model_id } => {
-                    if let Some(restored) = config.session_model(&provider, &model_id) {
+                    if !config.model_explicit
+                        && let Some(restored) = config.session_model(&provider, &model_id)
+                    {
                         model = restored;
                     }
                 }
@@ -129,7 +141,7 @@ impl AgentSessionRuntime {
                 _ => {}
             }
         }
-        thinking_level = clamp_thinking(&model, thinking_level);
+        thinking_level = clamp_thinking(&model, config.thinking.unwrap_or(thinking_level));
         let steering_mode = config.settings.steering_mode.clone();
         let follow_up_mode = config.settings.follow_up_mode.clone();
         let auto_compaction = config.settings.compaction.enabled;
@@ -183,26 +195,32 @@ impl AgentSessionRuntime {
         Ok(harness.prompt(message).await?)
     }
 
-    pub async fn steer(&self, message: impl Into<String>) -> Result<(), RuntimeError> {
+    pub async fn prompt_with_admission(
+        &self,
+        message: String,
+        admitted: impl Future<Output = ()>,
+    ) -> Result<Vec<Message>, RuntimeError> {
         let harness = self.state.read().await.harness.clone();
-        if !harness.is_running() {
-            return Err(RuntimeError::NotStreaming);
-        }
-        harness.steer(message).await;
+        Ok(harness.prompt_with_admission(message, admitted).await?)
+    }
+
+    pub async fn steer(&self, message: impl Into<String>) -> Result<(), RuntimeError> {
+        self.state.read().await.harness.steer(message).await;
         Ok(())
     }
 
     pub async fn follow_up(&self, message: impl Into<String>) -> Result<(), RuntimeError> {
-        let harness = self.state.read().await.harness.clone();
-        if !harness.is_running() {
-            return Err(RuntimeError::NotStreaming);
-        }
-        harness.follow_up(message).await;
+        self.state.read().await.harness.follow_up(message).await;
         Ok(())
     }
 
+    pub async fn clear_queue(&self) -> (Vec<String>, Vec<String>) {
+        self.state.read().await.harness.clear_queue().await
+    }
+
     pub async fn abort(&self) {
-        self.state.read().await.harness.abort().await;
+        let harness = self.state.read().await.harness.clone();
+        harness.abort().await;
     }
     pub async fn wait_for_idle(&self) {
         self.state
@@ -242,8 +260,28 @@ impl AgentSessionRuntime {
         })
     }
 
+    pub async fn model_api(&self) -> String {
+        self.state.read().await.model.api.clone()
+    }
+
     pub async fn messages(&self) -> Result<Vec<Message>, RuntimeError> {
         Ok(self.state.read().await.session.build_context().await?)
+    }
+
+    pub async fn transcript(&self) -> Result<Vec<Message>, RuntimeError> {
+        Ok(self
+            .state
+            .read()
+            .await
+            .session
+            .branch()
+            .await?
+            .into_iter()
+            .filter_map(|entry| match entry.payload {
+                SessionPayload::Message { message } => Some(message),
+                _ => None,
+            })
+            .collect())
     }
     pub async fn entries(
         &self,
@@ -283,6 +321,16 @@ impl AgentSessionRuntime {
         if state.harness.is_running() {
             return Err(RuntimeError::Busy);
         }
+        let next_model = model.as_ref().unwrap_or(&state.model);
+        let next_thinking = clamp_thinking(next_model, thinking.unwrap_or(state.thinking_level));
+        let harness = build_harness(
+            &self.config,
+            next_model,
+            next_thinking,
+            state.session.clone(),
+            &state.steering_mode,
+            &state.follow_up_mode,
+        )?;
         if let Some(model) = model {
             let entry = state
                 .session
@@ -294,27 +342,19 @@ impl AgentSessionRuntime {
             let _ = self.events.send(AgentEvent::EntryAppended { entry });
             state.model = model;
         }
-        if let Some(thinking) = thinking {
+        if thinking.is_some() || next_thinking != state.thinking_level {
             let entry = state
                 .session
                 .append(SessionPayload::ThinkingLevelChange {
-                    thinking_level: thinking,
+                    thinking_level: next_thinking,
                 })
                 .await?;
             let _ = self.events.send(AgentEvent::EntryAppended { entry });
-            state.thinking_level = thinking;
-            let _ = self
-                .events
-                .send(AgentEvent::ThinkingLevelChanged { level: thinking });
+            state.thinking_level = next_thinking;
+            let _ = self.events.send(AgentEvent::ThinkingLevelChanged {
+                level: next_thinking,
+            });
         }
-        let harness = build_harness(
-            &self.config,
-            &state.model,
-            state.thinking_level,
-            state.session.clone(),
-            &state.steering_mode,
-            &state.follow_up_mode,
-        )?;
         harness.set_auto_compaction(state.auto_compaction);
         harness.set_auto_retry(state.auto_retry);
         state.harness = harness.clone();
@@ -325,14 +365,50 @@ impl AgentSessionRuntime {
 
     #[must_use]
     pub fn available_models(&self) -> Vec<Model> {
-        all_models().cloned().collect()
+        self.config.registry.models().cloned().collect()
     }
 
-    pub(crate) async fn rpc_available_models(&self) -> Vec<Model> {
-        if self.config.provider == OPENAI_COMPATIBLE {
-            return vec![self.state.read().await.model.clone()];
+    pub async fn selectable_models(&self) -> Vec<Model> {
+        let current = self.state.read().await.model.clone();
+        let mut models: Vec<_> = self
+            .config
+            .registry
+            .models()
+            .filter(|model| {
+                model.provider == current.provider
+                    || self.config.registry.overrides(&model.provider).is_some()
+                    || provider_info(&model.provider).is_some_and(|info| {
+                        info.env_vars
+                            .iter()
+                            .any(|name| std::env::var_os(name).is_some())
+                    })
+            })
+            .cloned()
+            .collect();
+        if !models
+            .iter()
+            .any(|model| model.provider == current.provider && model.id == current.id)
+        {
+            models.insert(0, current);
         }
-        self.available_models()
+        models
+    }
+
+    pub async fn select_model(self: &Arc<Self>, pattern: &str) -> Result<Model, RuntimeError> {
+        if let Some((provider, id)) = pattern.split_once('/')
+            && let Some(model) = self.config.session_model(provider, id)
+        {
+            self.reconfigure(Some(model.clone()), None).await?;
+            return Ok(model);
+        }
+        let (model, thinking) = self
+            .config
+            .registry
+            .select(pattern, None)
+            .map_err(|error| RuntimeError::Unsupported(error.to_string()))?;
+        let model = model.clone();
+        self.reconfigure(Some(model.clone()), thinking).await?;
+        Ok(model)
     }
 
     pub async fn set_session_name(&self, name: String) -> Result<(), RuntimeError> {
@@ -371,13 +447,172 @@ impl AgentSessionRuntime {
         self.replace_session(session).await
     }
 
+    pub async fn export_html(&self, output: Option<&str>) -> Result<PathBuf, RuntimeError> {
+        let state = self.state.read().await;
+        let source = state.session.path().ok_or_else(|| {
+            RuntimeError::Unsupported("Cannot export in-memory session to HTML".into())
+        })?;
+        if !tokio::fs::try_exists(source)
+            .await
+            .map_err(SessionError::from)?
+        {
+            return Err(RuntimeError::Unsupported(
+                "Nothing to export yet - start a conversation first".into(),
+            ));
+        }
+        let name = source.file_stem().unwrap_or_default().to_string_lossy();
+        let path = output.map_or_else(
+            || PathBuf::from(format!("pi-session-{name}.html")),
+            PathBuf::from,
+        );
+        let entries = state.session.entries().await?;
+        let data = serde_json::json!({
+            "header":state.session.header(),
+            "entries":entries,
+            "leafId":state.session.leaf().await?,
+        });
+        let title = state.session_name.as_deref().unwrap_or("Pi session");
+        let title = escape_html(title);
+        let mut html = format!(
+            "<!doctype html><meta charset=utf-8><meta name=viewport content=\"width=device-width\">\
+             <title>{title}</title><style>body{{font:16px system-ui;max-width:52rem;margin:2rem auto;padding:0 1rem}}\
+             pre{{white-space:pre-wrap;overflow-wrap:anywhere}}article{{border-bottom:1px solid #888;padding:.5rem 0}}\
+             h2{{font-size:1rem}}</style><h1>{title}</h1>",
+        );
+        for entry in state.session.branch().await? {
+            let (role, body) = match entry.payload {
+                SessionPayload::Message {
+                    message: Message::User { content, .. },
+                } => (
+                    "User".to_owned(),
+                    content
+                        .into_iter()
+                        .map(|block| match block {
+                            crate::protocol::UserContent::Text { text } => text,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                ),
+                SessionPayload::Message {
+                    message:
+                        Message::Assistant {
+                            content,
+                            error_message,
+                            ..
+                        },
+                } => (
+                    "Assistant".to_owned(),
+                    content
+                        .into_iter()
+                        .map(|block| match block {
+                            crate::protocol::AssistantContent::Text { text } => text,
+                            crate::protocol::AssistantContent::Thinking { thinking, .. } => {
+                                format!("Thinking: {thinking}")
+                            }
+                            crate::protocol::AssistantContent::ToolCall {
+                                name, arguments, ..
+                            } => format!("{name} {arguments}"),
+                        })
+                        .chain(error_message)
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                ),
+                SessionPayload::Message {
+                    message:
+                        Message::ToolResult {
+                            tool_name, content, ..
+                        },
+                } => (tool_name, content),
+                SessionPayload::Message {
+                    message:
+                        Message::BashExecution {
+                            command, output, ..
+                        },
+                } => ("Shell".to_owned(), format!("$ {command}\n{output}")),
+                SessionPayload::Compaction { summary, .. }
+                | SessionPayload::BranchSummary { summary, .. } => ("Summary".to_owned(), summary),
+                _ => continue,
+            };
+            use std::fmt::Write as _;
+            write!(
+                html,
+                "<article><h2>{}</h2><pre>{}</pre></article>",
+                escape_html(&role),
+                escape_html(&body)
+            )
+            .expect("writing to String cannot fail");
+        }
+        let branch_data =
+            escape_html(&serde_json::to_string_pretty(&data).expect("session serialization"));
+        html.push_str(&format!(
+            "<details><summary>Session entries</summary><pre>{branch_data}</pre></details>\n"
+        ));
+
+        if tokio::fs::try_exists(&path)
+            .await
+            .map_err(SessionError::from)?
+            && tokio::fs::canonicalize(&path)
+                .await
+                .map_err(SessionError::from)?
+                == tokio::fs::canonicalize(source)
+                    .await
+                    .map_err(SessionError::from)?
+        {
+            return Err(RuntimeError::Unsupported(
+                "cannot overwrite the session file".into(),
+            ));
+        }
+        let temporary = path.with_file_name(format!(".pi-export-{}.tmp", uuid::Uuid::new_v4()));
+        let result = async {
+            let mut file = tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary)
+                .await?;
+            file.write_all(html.as_bytes()).await?;
+            file.flush().await?;
+            drop(file);
+            tokio::fs::rename(&temporary, &path).await
+        }
+        .await;
+        if let Err(error) = result {
+            let _ = tokio::fs::remove_file(&temporary).await;
+            return Err(SessionError::from(error).into());
+        }
+        Ok(path)
+    }
+
     pub async fn switch_session(
         self: &Arc<Self>,
         path: impl AsRef<Path>,
     ) -> Result<(), RuntimeError> {
-        let session: Arc<dyn SessionStore> =
-            Arc::new(JsonlSession::open_with_cwd(path, &self.config.cwd, None).await?);
-        self.replace_session(session).await
+        self.open_session(path.as_ref(), false, false).await
+    }
+
+    pub async fn open_session(
+        self: &Arc<Self>,
+        path: &Path,
+        continue_in_current_directory: bool,
+        fork: bool,
+    ) -> Result<(), RuntimeError> {
+        let path = tokio::fs::canonicalize(path)
+            .await
+            .map_err(SessionError::from)?;
+        let session = JsonlSession::open_with_cwd(path, &self.config.cwd, None).await?;
+        if fork {
+            let destination = default_session_path(
+                &self.config.agent_dir,
+                &self.config.cwd,
+                self.config.settings.session_dir.as_deref(),
+            );
+            session.fork_to(&destination, &self.config.cwd).await?;
+            let fork = JsonlSession::open(&destination).await?;
+            return self.replace_session(Arc::new(fork)).await;
+        }
+        if !continue_in_current_directory {
+            session.check_cwd().await?;
+        }
+        self.replace_session(Arc::new(session)).await
     }
 
     pub async fn fork(
@@ -389,16 +624,11 @@ impl AgentSessionRuntime {
         if state.harness.is_running() {
             return Err(RuntimeError::Busy);
         }
-        let source_path = state
-            .session
-            .path()
-            .map(|path| path.to_string_lossy().into_owned());
-        let branch = state.session.branch().await?;
+        let source_path = state.session.path().map(Path::to_path_buf);
+        let entries = state.session.entries().await?;
         drop(state);
-        let target = branch
-            .iter()
-            .position(|entry| entry.id == entry_id)
-            .ok_or_else(|| RuntimeError::Unsupported(format!("entry not found: {entry_id}")))?;
+        let branch = crate::session::branch_at(&entries, Some(&entry_id))?;
+        let target = branch.len() - 1;
         let selected_text = match &branch[target].payload {
             SessionPayload::Message {
                 message: Message::User { content, .. },
@@ -416,14 +646,84 @@ impl AgentSessionRuntime {
             &self.config.cwd,
             self.config.settings.session_dir.as_deref(),
         );
-        let session: Arc<dyn SessionStore> =
-            Arc::new(JsonlSession::open_with_cwd(path, &self.config.cwd, source_path).await?);
         let end = if include_target { target + 1 } else { target };
-        for entry in &branch[..end] {
-            session.append(entry.payload.clone()).await?;
-        }
-        self.replace_session(session).await?;
+        JsonlSession::write_fork(
+            &path,
+            &self.config.cwd,
+            source_path.as_deref(),
+            &branch[..end],
+        )
+        .await?;
+        self.replace_session(Arc::new(JsonlSession::open(&path).await?))
+            .await?;
         Ok(selected_text)
+    }
+
+    pub async fn navigate_tree(
+        self: &Arc<Self>,
+        id: &str,
+        summarize: Option<&str>,
+    ) -> Result<(), RuntimeError> {
+        let state = self.state.read().await;
+        if state.harness.is_running() {
+            return Err(RuntimeError::Busy);
+        }
+        let session = state.session.clone();
+        let entries = session.entries().await?;
+        if !entries.iter().any(|entry| entry.id == id) {
+            return Err(RuntimeError::Unsupported(format!("entry not found: {id}")));
+        }
+        let previous = session.branch().await?;
+        let previous_leaf = previous.last().map(|entry| entry.id.clone());
+        let summary =
+            if let (Some(instructions), Some(from_id)) = (summarize, previous_leaf.as_ref()) {
+                let by_id = entries
+                    .iter()
+                    .map(|entry| (entry.id.as_str(), entry))
+                    .collect::<std::collections::HashMap<_, _>>();
+                let mut retained = std::collections::HashSet::new();
+                let mut target = Some(id);
+                while let Some(id) = target {
+                    if !retained.insert(id) {
+                        break;
+                    }
+                    target = by_id.get(id).and_then(|entry| entry.parent_id.as_deref());
+                }
+                let messages = previous
+                    .into_iter()
+                    .filter(|entry| !retained.contains(entry.id.as_str()))
+                    .filter_map(|entry| match entry.payload {
+                        SessionPayload::Message { message } => Some(message),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                if messages.is_empty() {
+                    None
+                } else {
+                    let (summary, usage) = state
+                        .harness
+                        .summarize_branch(&messages, instructions)
+                        .await?;
+                    Some(SessionPayload::BranchSummary {
+                        from_id: from_id.clone(),
+                        summary,
+                        details: None,
+                        usage: Some(usage),
+                        from_hook: false,
+                    })
+                }
+            } else {
+                None
+            };
+        session.set_leaf(Some(id.to_owned())).await?;
+        if let Some(summary) = summary
+            && let Err(error) = session.append(summary).await
+        {
+            session.set_leaf(previous_leaf).await?;
+            return Err(error.into());
+        }
+        drop(state);
+        self.replace_session(session).await
     }
 
     pub async fn clone_session(self: &Arc<Self>) -> Result<(), RuntimeError> {
@@ -448,25 +748,27 @@ impl AgentSessionRuntime {
             return Err(RuntimeError::Busy);
         }
         let mut restored_name = None;
+        let mut restored_model = state.model.clone();
+        let mut restored_thinking = state.thinking_level;
         for entry in &branch {
             match &entry.payload {
                 SessionPayload::ModelChange { provider, model_id } => {
                     if let Some(model) = self.config.session_model(provider, model_id) {
-                        state.model = model;
+                        restored_model = model;
                     }
                 }
                 SessionPayload::ThinkingLevelChange { thinking_level } => {
-                    state.thinking_level = *thinking_level;
+                    restored_thinking = *thinking_level;
                 }
                 SessionPayload::SessionInfo { name } => restored_name = name.clone(),
                 _ => {}
             }
         }
-        state.thinking_level = clamp_thinking(&state.model, state.thinking_level);
+        restored_thinking = clamp_thinking(&restored_model, restored_thinking);
         let harness = build_harness(
             &self.config,
-            &state.model,
-            state.thinking_level,
+            &restored_model,
+            restored_thinking,
             session.clone(),
             &state.steering_mode,
             &state.follow_up_mode,
@@ -475,6 +777,8 @@ impl AgentSessionRuntime {
         harness.set_auto_retry(state.auto_retry);
         state.session = session;
         state.harness = harness.clone();
+        state.model = restored_model;
+        state.thinking_level = restored_thinking;
         state.session_name = restored_name;
         drop(state);
         self.forward_events(harness);
@@ -619,6 +923,12 @@ pub struct ValueBashResult {
     pub full_output_path: Option<String>,
 }
 
+fn escape_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 fn resolve_model(config: &RuntimeConfig) -> Result<Model, RuntimeError> {
     let provider = config.provider.as_str();
     let requested = config.model.as_deref();
@@ -633,11 +943,19 @@ fn resolve_model(config: &RuntimeConfig) -> Result<Model, RuntimeError> {
                 .into()
             });
     }
-    let default =
-        provider_info(provider).ok_or_else(|| ProviderConfigError::Unknown(provider.into()))?;
-    let id = requested.unwrap_or(default.default_model);
-    if let Some(model) = find_model(provider, id) {
-        return Ok(model.clone());
+    let default = provider_info(provider);
+    let id = requested
+        .or_else(|| default.map(|info| info.default_model))
+        .or_else(|| {
+            config
+                .registry
+                .models()
+                .find(|model| model.provider == provider)
+                .map(|model| model.id.as_str())
+        })
+        .ok_or_else(|| ProviderConfigError::Unknown(provider.into()))?;
+    if let Some(model) = config.session_model(provider, id) {
+        return Ok(model);
     }
     if provider == "radius" {
         return Ok(Model {
@@ -645,7 +963,10 @@ fn resolve_model(config: &RuntimeConfig) -> Result<Model, RuntimeError> {
             name: id.into(),
             api: "pi-messages".into(),
             provider: provider.into(),
-            base_url: default.default_base_url.into(),
+            base_url: default
+                .expect("radius is a built-in provider")
+                .default_base_url
+                .into(),
             reasoning: true,
             input: vec!["text".into()],
             cost: ModelCost::default(),
@@ -705,9 +1026,11 @@ async fn create_session(config: &RuntimeConfig) -> Result<Arc<dyn SessionStore>,
             config.settings.session_dir.as_deref(),
         )
     });
-    Ok(Arc::new(
-        JsonlSession::open_with_cwd(path, &config.cwd, None).await?,
-    ))
+    let session = JsonlSession::open_with_cwd(path, &config.cwd, None).await?;
+    if !config.allow_missing_session_cwd {
+        session.check_cwd().await?;
+    }
+    Ok(Arc::new(session))
 }
 
 fn build_harness(
@@ -718,13 +1041,31 @@ fn build_harness(
     steering_mode: &str,
     follow_up_mode: &str,
 ) -> Result<Arc<Harness>, RuntimeError> {
-    let provider = create_provider(
-        &model.provider,
-        Some(&model.id),
-        config
-            .base_url_for(&model.provider)
-            .or(Some(&model.base_url)),
-    )?;
+    let base_url = config
+        .base_url_for(&model.provider)
+        .unwrap_or(&model.base_url);
+    let provider: Arc<dyn crate::provider::Provider> = if model.api == "openai-codex-responses" {
+        crate::model_registry::validate_endpoint(base_url).map_err(|_| {
+            ProviderConfigError::InvalidBaseUrl {
+                provider: model.provider.clone(),
+            }
+        })?;
+        Arc::new(
+            crate::provider::OpenAiProvider::new("", &model.id)
+                .with_provider_name(&model.provider)
+                .with_base_url(base_url)
+                .with_endpoint("codex/responses")
+                .with_codex_compat()
+                .with_codex_auth_dir(&config.agent_dir)
+                .with_header("originator", "pi")
+                .with_header("openai-beta", "responses=experimental")
+                .with_context_window(model.context_window),
+        )
+    } else if let Some(overrides) = config.registry.overrides(&model.provider) {
+        crate::provider::create_configured_provider(model, overrides, base_url)?
+    } else {
+        create_provider(&model.provider, Some(&model.id), Some(base_url))?
+    };
     let mut harness = HarnessConfig::new(&config.system_prompt);
     harness.steering_mode = queue_mode(steering_mode);
     harness.follow_up_mode = queue_mode(follow_up_mode);
@@ -765,7 +1106,7 @@ fn queue_mode(value: &str) -> QueueMode {
     }
 }
 
-fn default_session_path(agent_dir: &Path, cwd: &Path, custom_dir: Option<&Path>) -> PathBuf {
+pub fn default_session_path(agent_dir: &Path, cwd: &Path, custom_dir: Option<&Path>) -> PathBuf {
     if let Some(directory) = custom_dir {
         return directory.join(format!("{}.jsonl", uuid::Uuid::now_v7()));
     }

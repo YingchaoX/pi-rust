@@ -23,6 +23,7 @@ pub struct OpenAiProvider {
     request_model: String,
     extra_headers: BTreeMap<String, String>,
     codex_compat: bool,
+    codex_auth_dir: Option<std::path::PathBuf>,
     context_window: u64,
 }
 
@@ -41,6 +42,7 @@ impl OpenAiProvider {
             request_model: String::new(),
             extra_headers: BTreeMap::new(),
             codex_compat: false,
+            codex_auth_dir: None,
             context_window: 200_000,
         }
     }
@@ -89,6 +91,11 @@ impl OpenAiProvider {
     #[must_use]
     pub const fn with_codex_compat(mut self) -> Self {
         self.codex_compat = true;
+        self
+    }
+
+    pub(crate) fn with_codex_auth_dir(mut self, path: &std::path::Path) -> Self {
+        self.codex_auth_dir = Some(path.to_owned());
         self
     }
 
@@ -173,19 +180,36 @@ impl Provider for OpenAiProvider {
             payload["reasoning"] = json!({"effort":effort,"summary":"auto"});
             payload["include"] = json!(["reasoning.encrypted_content"]);
         }
+        let codex = if let Some(directory) = &self.codex_auth_dir {
+            Some(tokio::select! {
+                () = cancel.cancelled() => return Err(ProviderError::Aborted),
+                result = crate::auth::codex_credentials(directory) =>
+                    result.map_err(|error| ProviderError::Authentication(error.to_string()))?,
+            })
+        } else {
+            None
+        };
         let mut http_request = self
             .client
             .post(format!("{}/{}", self.base_url, self.endpoint))
             .header(
                 &self.auth_header,
-                format!("{}{}", self.auth_prefix, self.api_key),
+                format!(
+                    "{}{}",
+                    self.auth_prefix,
+                    codex
+                        .as_ref()
+                        .map_or(self.api_key.as_str(), |(access, _)| access)
+                ),
             )
             .json(&payload);
+        if let Some((_, account)) = codex {
+            http_request = http_request.header("chatgpt-account-id", account);
+        }
         for (name, value) in &self.extra_headers {
             http_request = http_request.header(name, value);
         }
-        let http_request =
-            with_provider_headers(http_request, &self.provider_name, &request.messages);
+        let http_request = with_provider_headers(http_request, &self.provider_name, &request);
         let response = tokio::select! {
             () = cancel.cancelled() => return Err(ProviderError::Aborted),
             response = http_request.send() => response.map_err(|error| ProviderError::Request(error.to_string()))?,

@@ -176,7 +176,9 @@ impl Provider for PiMessagesProvider {
                         if let Some(AssistantContent::Text { text }) = blocks.get_mut(&index) {
                             text.push_str(delta);
                         }
-                        let _ = events.send(ProviderEvent::TextDelta {
+                        let _ = events.send(ProviderEvent::IndexedTextDelta {
+                            index,
+                            thinking: false,
                             delta: delta.into(),
                         });
                     }
@@ -201,7 +203,9 @@ impl Provider for PiMessagesProvider {
                         {
                             thinking.push_str(delta);
                         }
-                        let _ = events.send(ProviderEvent::ThinkingDelta {
+                        let _ = events.send(ProviderEvent::IndexedTextDelta {
+                            index,
+                            thinking: true,
                             delta: delta.into(),
                         });
                     }

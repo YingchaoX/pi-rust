@@ -1,4 +1,5 @@
 mod anthropic;
+#[cfg(feature = "bedrock")]
 mod bedrock;
 mod deepseek;
 mod fake;
@@ -18,13 +19,14 @@ use crate::protocol::{Message, ProviderEvent};
 use crate::tools::ToolSpec;
 
 pub use anthropic::AnthropicProvider;
+#[cfg(feature = "bedrock")]
 pub use bedrock::BedrockProvider;
 pub use deepseek::ChatCompletionsProvider;
 pub use fake::FakeProvider;
 pub use google::GoogleProvider;
 pub use openai::OpenAiProvider;
 pub use pi_messages::PiMessagesProvider;
-pub(crate) use registry::OPENAI_COMPATIBLE;
+pub(crate) use registry::{OPENAI_COMPATIBLE, create_configured_provider};
 pub use registry::{
     ProviderConfigError, ProviderInfo, ProviderProtocol, create_provider, detect_provider,
     provider_catalog, provider_info,
@@ -81,6 +83,7 @@ pub(crate) fn http_error(status: reqwest::StatusCode, body: String) -> ProviderE
     }
 }
 
+#[cfg(feature = "bedrock")]
 pub(crate) fn classify_error(message: String) -> ProviderError {
     let lower = message.to_ascii_lowercase();
     if lower.contains("contextlength")
@@ -131,10 +134,10 @@ pub trait Provider: Send + Sync {
 fn with_provider_headers(
     mut request: reqwest::RequestBuilder,
     provider: &str,
-    messages: &[Message],
+    context: &ProviderRequest,
 ) -> reqwest::RequestBuilder {
     if provider == "github-copilot" {
-        let initiator = if matches!(messages.last(), Some(Message::User { .. })) {
+        let initiator = if matches!(context.messages.last(), Some(Message::User { .. })) {
             "user"
         } else {
             "agent"
@@ -150,6 +153,13 @@ fn with_provider_headers(
         request = request.header("user-agent", "KimiCLI/1.5");
     } else if provider == "nvidia" {
         request = request.header("nvcf-poll-seconds", "3600");
+    }
+    if let Some(model) = &context.model {
+        for (name, value) in &model.headers {
+            if let Some(value) = crate::model_registry::config_value(value) {
+                request = request.header(name, value);
+            }
+        }
     }
     request
 }

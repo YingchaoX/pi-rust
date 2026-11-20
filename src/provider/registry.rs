@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
-use crate::model::find_model;
+use crate::model::{Model, find_model};
+use crate::model_registry::{ProviderOverrides, config_value, validate_endpoint};
 
 use super::{
-    AnthropicProvider, BedrockProvider, ChatCompletionsProvider, GoogleProvider, OpenAiProvider,
-    PiMessagesProvider, Provider,
+    AnthropicProvider, ChatCompletionsProvider, GoogleProvider, OpenAiProvider, PiMessagesProvider,
+    Provider,
 };
 
 pub(crate) const OPENAI_COMPATIBLE: &str = "openai-compatible";
@@ -37,6 +38,8 @@ pub struct ProviderInfo {
 pub enum ProviderConfigError {
     #[error("unknown provider: {0}")]
     Unknown(String),
+    #[error("provider {provider} uses API {api}, which is not implemented for custom endpoints")]
+    UnsupportedApi { provider: String, api: String },
     #[error("{provider} requires one of: {variables}")]
     MissingCredential { provider: String, variables: String },
     #[error("{provider} requires configuration variable {variable}")]
@@ -430,6 +433,80 @@ pub fn detect_provider() -> Option<&'static ProviderInfo> {
         })
 }
 
+pub(crate) fn create_configured_provider(
+    model: &Model,
+    config: &ProviderOverrides,
+    endpoint: &str,
+) -> Result<Arc<dyn Provider>, ProviderConfigError> {
+    let provider = model.provider.as_str();
+    let built_in = provider_info(provider);
+    if config.api_key.is_none()
+        && config.api.is_none()
+        && !config.auth_header
+        && built_in.is_some()
+        && find_model(provider, &model.id).is_some_and(|original| original.api == model.api)
+    {
+        return create_provider(provider, Some(&model.id), Some(endpoint));
+    }
+    validate_endpoint(endpoint).map_err(|_| ProviderConfigError::InvalidBaseUrl {
+        provider: provider.into(),
+    })?;
+    let key = match config.api_key.as_deref() {
+        Some(value) => {
+            config_value(value).ok_or_else(|| ProviderConfigError::MissingCredential {
+                provider: provider.into(),
+                variables: "apiKey in models.json".into(),
+            })?
+        }
+        None => built_in
+            .and_then(|info| {
+                info.env_vars
+                    .iter()
+                    .find_map(|name| std::env::var(name).ok())
+            })
+            .unwrap_or_default(),
+    };
+    match model.api.as_str() {
+        "openai-completions" => Ok(Arc::new(
+            ChatCompletionsProvider::compatible(provider, key, endpoint, &model.id)
+                .with_context_window(model.context_window)
+                .with_thinking_compat(
+                    "none",
+                    model
+                        .compat
+                        .as_ref()
+                        .and_then(|compat| compat["supportsReasoningEffort"].as_bool())
+                        .unwrap_or(model.reasoning),
+                    model
+                        .compat
+                        .as_ref()
+                        .and_then(|compat| compat["requiresReasoningContent"].as_bool())
+                        .unwrap_or(false),
+                ),
+        )),
+        "openai-responses" => Ok(Arc::new(
+            OpenAiProvider::new(key, &model.id)
+                .with_provider_name(provider)
+                .with_base_url(endpoint)
+                .with_context_window(model.context_window),
+        )),
+        "anthropic-messages" => {
+            let api = AnthropicProvider::new(key, &model.id)
+                .with_provider_name(provider)
+                .with_base_url(endpoint);
+            Ok(Arc::new(if config.auth_header {
+                api.with_auth_header("authorization", "Bearer ")
+            } else {
+                api
+            }))
+        }
+        _ => Err(ProviderConfigError::UnsupportedApi {
+            provider: provider.into(),
+            api: model.api.clone(),
+        }),
+    }
+}
+
 pub fn create_provider(
     provider_id: &str,
     model: Option<&str>,
@@ -470,9 +547,15 @@ pub fn create_provider(
     }
     let protocol = protocol_for_model(provider_id, model.unwrap_or(info.default_model));
     if protocol == ProviderProtocol::BedrockConverseStream {
-        return Ok(Arc::new(BedrockProvider::new(
+        #[cfg(feature = "bedrock")]
+        return Ok(Arc::new(super::BedrockProvider::new(
             model.unwrap_or(info.default_model),
         )));
+        #[cfg(not(feature = "bedrock"))]
+        return Err(ProviderConfigError::UnsupportedProtocol {
+            provider: provider_id.into(),
+            protocol,
+        });
     }
     let codex_auth = (protocol == ProviderProtocol::OpenAiCodexResponses)
         .then(resolve_codex_auth)
