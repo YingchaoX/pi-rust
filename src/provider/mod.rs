@@ -24,6 +24,7 @@ pub use fake::FakeProvider;
 pub use google::GoogleProvider;
 pub use openai::OpenAiProvider;
 pub use pi_messages::PiMessagesProvider;
+pub(crate) use registry::OPENAI_COMPATIBLE;
 pub use registry::{
     ProviderConfigError, ProviderInfo, ProviderProtocol, create_provider, detect_provider,
     provider_catalog, provider_info,

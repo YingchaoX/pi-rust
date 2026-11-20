@@ -8,7 +8,9 @@ use tokio_util::sync::CancellationToken;
 use crate::protocol::{AssistantContent, Message, ProviderEvent, StopReason, Usage, now_ms};
 
 use super::sse::SseDecoder;
-use super::{Provider, ProviderError, ProviderRequest, http_error, with_provider_headers};
+use super::{
+    OPENAI_COMPATIBLE, Provider, ProviderError, ProviderRequest, http_error, with_provider_headers,
+};
 
 #[derive(Debug, Clone)]
 pub struct ChatCompletionsProvider {
@@ -292,7 +294,7 @@ impl Provider for ChatCompletionsProvider {
             "stream":true,
             "stream_options":{"include_usage":true}
         });
-        if let Some(model) = request.model.as_ref() {
+        if let Some(model) = request.model.as_ref().filter(|model| model.max_tokens > 0) {
             let field = compat
                 .and_then(|value| value.get("maxTokensField"))
                 .and_then(Value::as_str)
@@ -330,17 +332,18 @@ impl Provider for ChatCompletionsProvider {
         if !tools.is_empty() {
             payload["tools"] = Value::Array(tools);
         }
-        let http_request = with_provider_headers(
-            self.client
-                .post(format!("{}/chat/completions", self.base_url))
-                .header(
-                    &self.auth_header,
-                    format!("{}{}", self.auth_prefix, self.api_key),
-                )
-                .json(&payload),
-            &self.provider_name,
-            &request.messages,
-        );
+        let mut http_request = self
+            .client
+            .post(format!("{}/chat/completions", self.base_url))
+            .json(&payload);
+        if self.provider_name != OPENAI_COMPATIBLE || !self.api_key.is_empty() {
+            http_request = http_request.header(
+                &self.auth_header,
+                format!("{}{}", self.auth_prefix, self.api_key),
+            );
+        }
+        let http_request =
+            with_provider_headers(http_request, &self.provider_name, &request.messages);
         let response = tokio::select! {
             () = cancel.cancelled() => return Err(ProviderError::Aborted),
             response = http_request.send() => response.map_err(|error| ProviderError::Request(error.to_string()))?,

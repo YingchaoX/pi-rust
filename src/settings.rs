@@ -76,6 +76,7 @@ impl Default for RetryConfig {
 pub struct Settings {
     pub default_provider: Option<String>,
     pub default_model: Option<String>,
+    pub default_base_url: Option<String>,
     pub default_thinking_level: ThinkingLevel,
     pub transport: TransportSetting,
     pub steering_mode: String,
@@ -93,6 +94,7 @@ impl Default for Settings {
         Self {
             default_provider: None,
             default_model: None,
+            default_base_url: None,
             default_thinking_level: ThinkingLevel::Off,
             transport: TransportSetting::Auto,
             steering_mode: "one-at-a-time".into(),
@@ -182,21 +184,29 @@ mod tests {
         tokio::fs::create_dir_all(&agent).await.unwrap();
         tokio::fs::write(
             agent.join("settings.json"),
-            r#"{"compaction":{"reserveTokens":100},"defaultProvider":"openai"}"#,
+            r#"{"compaction":{"reserveTokens":100},"defaultProvider":"openai","defaultBaseUrl":"https://global.example/v1"}"#,
         )
         .await
         .unwrap();
         tokio::fs::write(
             cwd.join(".pi/settings.json"),
-            r#"{"compaction":{"keepRecentTokens":50}}"#,
+            r#"{"compaction":{"keepRecentTokens":50},"defaultBaseUrl":"https://project.example/v1"}"#,
         )
         .await
         .unwrap();
         let settings = Settings::load(&agent, &cwd, true).await.unwrap();
         assert_eq!(settings.default_provider.as_deref(), Some("openai"));
+        assert_eq!(
+            settings.default_base_url.as_deref(),
+            Some("https://project.example/v1")
+        );
         assert_eq!(settings.compaction.reserve_tokens, 100);
         assert_eq!(settings.compaction.keep_recent_tokens, 50);
         let untrusted = Settings::load(&agent, &cwd, false).await.unwrap();
+        assert_eq!(
+            untrusted.default_base_url.as_deref(),
+            Some("https://global.example/v1")
+        );
         assert_eq!(untrusted.compaction.keep_recent_tokens, 20_000);
     }
 }

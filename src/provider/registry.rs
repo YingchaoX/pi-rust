@@ -7,6 +7,8 @@ use super::{
     PiMessagesProvider, Provider,
 };
 
+pub(crate) const OPENAI_COMPATIBLE: &str = "openai-compatible";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderProtocol {
     AnthropicMessages,
@@ -39,6 +41,13 @@ pub enum ProviderConfigError {
     MissingCredential { provider: String, variables: String },
     #[error("{provider} requires configuration variable {variable}")]
     MissingConfiguration { provider: String, variable: String },
+    #[error("{provider} requires {option}")]
+    MissingOption {
+        provider: String,
+        option: &'static str,
+    },
+    #[error("{provider} requires an HTTP or HTTPS base URL without a query or fragment")]
+    InvalidBaseUrl { provider: String },
     #[error("provider {provider} uses {protocol:?}, which is not implemented yet")]
     UnsupportedProtocol {
         provider: String,
@@ -232,6 +241,14 @@ const PROVIDERS: &[ProviderInfo] = &[
         ProviderProtocol::OpenAiCodexResponses,
     ),
     info(
+        OPENAI_COMPATIBLE,
+        "OpenAI-compatible Chat Completions",
+        &["OPENAI_COMPATIBLE_API_KEY"],
+        "",
+        "",
+        ProviderProtocol::OpenAiCompletions,
+    ),
+    info(
         "opencode",
         "OpenCode Zen",
         &["OPENCODE_API_KEY"],
@@ -384,10 +401,11 @@ pub fn provider_info(id: &str) -> Option<&'static ProviderInfo> {
 #[must_use]
 pub fn detect_provider() -> Option<&'static ProviderInfo> {
     let keyed = PROVIDERS.iter().find(|provider| {
-        provider
-            .env_vars
-            .iter()
-            .any(|name| std::env::var_os(name).is_some())
+        provider.id != OPENAI_COMPATIBLE
+            && provider
+                .env_vars
+                .iter()
+                .any(|name| std::env::var_os(name).is_some())
     });
     keyed
         .or_else(|| {
@@ -419,6 +437,37 @@ pub fn create_provider(
 ) -> Result<Arc<dyn Provider>, ProviderConfigError> {
     let info = provider_info(provider_id)
         .ok_or_else(|| ProviderConfigError::Unknown(provider_id.to_owned()))?;
+    if provider_id == OPENAI_COMPATIBLE {
+        let model = model.filter(|id| !id.trim().is_empty()).ok_or_else(|| {
+            ProviderConfigError::MissingOption {
+                provider: provider_id.into(),
+                option: "--model",
+            }
+        })?;
+        let base_url = base_url
+            .filter(|url| !url.trim().is_empty())
+            .ok_or_else(|| ProviderConfigError::MissingOption {
+                provider: provider_id.into(),
+                option: "--base-url or defaultBaseUrl in settings.json",
+            })?;
+        if !reqwest::Url::parse(base_url).is_ok_and(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url.host().is_some()
+                && url.query().is_none()
+                && url.fragment().is_none()
+        }) {
+            return Err(ProviderConfigError::InvalidBaseUrl {
+                provider: provider_id.into(),
+            });
+        }
+        let api_key = std::env::var(info.env_vars[0]).unwrap_or_default();
+        return Ok(Arc::new(ChatCompletionsProvider::compatible(
+            provider_id,
+            api_key,
+            base_url,
+            model,
+        )));
+    }
     let protocol = protocol_for_model(provider_id, model.unwrap_or(info.default_model));
     if protocol == ProviderProtocol::BedrockConverseStream {
         return Ok(Arc::new(BedrockProvider::new(
@@ -798,7 +847,13 @@ mod tests {
 
     #[test]
     fn catalog_matches_pi_provider_count_and_has_unique_ids() {
-        assert_eq!(provider_catalog().len(), 38);
+        assert_eq!(
+            provider_catalog()
+                .iter()
+                .filter(|provider| provider.id != OPENAI_COMPATIBLE)
+                .count(),
+            38
+        );
         let mut ids = provider_catalog()
             .iter()
             .map(|provider| provider.id)

@@ -76,6 +76,31 @@ pi-rust --provider deepseek --ephemeral "Explain this codebase"
 
 Provider detection uses available credentials when `--provider` is omitted. Run `pi-rust --list-providers` to see the complete catalog, default models, credential environment variables, and selected protocols. Select a model with `--model PROVIDER_MODEL_ID` and override a compatible endpoint with `--base-url URL`.
 
+For a self-hosted model or an internal gateway that serves OpenAI-compatible streaming Chat Completions with tool calls, pass its API base URL and model ID directly:
+
+```bash
+pi-rust --provider openai-compatible \
+  --base-url http://127.0.0.1:8000/v1 \
+  --model Qwen3-32B \
+  "Inspect this repository"
+```
+
+The endpoint receives requests at `<base-url>/chat/completions`. Set `OPENAI_COMPATIBLE_API_KEY` if the server requires bearer authentication. The server controls the output token limit, and the harness assumes a 32,768-token context window for proactive compaction.
+
+To use the same endpoint by default, save these values in `~/.pi-rust/agent/settings.json`:
+
+```json
+{
+  "defaultProvider": "openai-compatible",
+  "defaultModel": "Qwen3-32B",
+  "defaultBaseUrl": "http://127.0.0.1:8000/v1"
+}
+```
+
+Run `pi-rust` in a terminal to enter an interactive session. Each line continues the same conversation. Type `/exit` or press Ctrl-D to leave. Run `pi-rust "Inspect this repository"` for a single turn, or pipe a prompt into stdin.
+
+`defaultBaseUrl` applies to `defaultProvider`, and `--base-url` overrides it.
+
 The default tools are `read,bash,edit,write`. Passing `--tools` creates an allow-list; optional tools must be enabled explicitly:
 
 ```bash
@@ -117,7 +142,7 @@ Settings are recursively merged with this precedence:
 3. agent-directory `settings.json`
 4. built-in defaults
 
-P0 settings cover default provider/model/thinking, transport, queue modes, compaction, retry, thinking budgets, session directory, and HTTP/WebSocket timeouts.
+P0 settings cover default provider/model/base URL/thinking, transport, queue modes, compaction, retry, thinking budgets, session directory, and HTTP/WebSocket timeouts.
 
 ## Providers and credentials
 

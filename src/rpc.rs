@@ -132,7 +132,7 @@ async fn handle_command(
         }
         "cycle_model" => {
             let current = runtime.snapshot().await?.model;
-            let models = runtime.available_models();
+            let models = runtime.rpc_available_models().await;
             let index = models
                 .iter()
                 .position(|model| model.provider == current.provider && model.id == current.id)
@@ -146,7 +146,7 @@ async fn handle_command(
                 json!({"model":next,"thinkingLevel":thinking,"isScoped":false}),
             ))
         }
-        "get_available_models" => Ok(Some(json!({"models":runtime.available_models()}))),
+        "get_available_models" => Ok(Some(json!({"models":runtime.rpc_available_models().await}))),
         "set_thinking_level" => {
             runtime
                 .set_thinking_level(parse_thinking(command.get("level"))?)

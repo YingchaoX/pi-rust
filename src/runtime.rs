@@ -10,7 +10,7 @@ use crate::context::CompactionSettings;
 use crate::model::{Model, ModelCost, ThinkingLevel, all_models, find_model};
 use crate::permission::AllowAllPolicy;
 use crate::protocol::{AgentEvent, Message};
-use crate::provider::{ProviderConfigError, create_provider, provider_info};
+use crate::provider::{OPENAI_COMPATIBLE, ProviderConfigError, create_provider, provider_info};
 use crate::session::{JsonlSession, MemorySession, SessionError, SessionPayload, SessionStore};
 use crate::settings::Settings;
 use crate::tools::ToolError;
@@ -30,6 +30,26 @@ pub struct RuntimeConfig {
     pub ephemeral: bool,
     pub settings: Settings,
     pub tools: ToolRegistry,
+}
+
+impl RuntimeConfig {
+    fn base_url_for(&self, provider: &str) -> Option<&str> {
+        self.base_url.as_deref().or_else(|| {
+            if self.settings.default_provider.as_deref() == Some(provider) {
+                self.settings.default_base_url.as_deref()
+            } else {
+                None
+            }
+        })
+    }
+
+    fn session_model(&self, provider: &str, model: &str) -> Option<Model> {
+        if self.provider == OPENAI_COMPATIBLE {
+            return (provider == OPENAI_COMPATIBLE && !model.trim().is_empty())
+                .then(|| compatible_model(model, self.base_url_for(provider)));
+        }
+        find_model(provider, model).cloned()
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -91,15 +111,15 @@ pub struct RuntimeSnapshot {
 
 impl AgentSessionRuntime {
     pub async fn new(config: RuntimeConfig) -> Result<Arc<Self>, RuntimeError> {
-        let mut model = resolve_model(&config.provider, config.model.as_deref())?;
+        let mut model = resolve_model(&config)?;
         let mut thinking_level = clamp_thinking(&model, config.settings.default_thinking_level);
         let session = create_session(&config).await?;
         let mut session_name = None;
         for entry in session.branch().await? {
             match entry.payload {
                 SessionPayload::ModelChange { provider, model_id } => {
-                    if let Some(restored) = find_model(&provider, &model_id) {
-                        model = restored.clone();
+                    if let Some(restored) = config.session_model(&provider, &model_id) {
+                        model = restored;
                     }
                 }
                 SessionPayload::ThinkingLevelChange {
@@ -237,8 +257,9 @@ impl AgentSessionRuntime {
         provider: &str,
         model_id: &str,
     ) -> Result<Model, RuntimeError> {
-        let model = find_model(provider, model_id)
-            .cloned()
+        let model = self
+            .config
+            .session_model(provider, model_id)
             .ok_or_else(|| RuntimeError::ModelNotFound(provider.into(), model_id.into()))?;
         self.reconfigure(Some(model.clone()), None).await?;
         Ok(model)
@@ -305,6 +326,13 @@ impl AgentSessionRuntime {
     #[must_use]
     pub fn available_models(&self) -> Vec<Model> {
         all_models().cloned().collect()
+    }
+
+    pub(crate) async fn rpc_available_models(&self) -> Vec<Model> {
+        if self.config.provider == OPENAI_COMPATIBLE {
+            return vec![self.state.read().await.model.clone()];
+        }
+        self.available_models()
     }
 
     pub async fn set_session_name(&self, name: String) -> Result<(), RuntimeError> {
@@ -423,8 +451,8 @@ impl AgentSessionRuntime {
         for entry in &branch {
             match &entry.payload {
                 SessionPayload::ModelChange { provider, model_id } => {
-                    if let Some(model) = find_model(provider, model_id) {
-                        state.model = model.clone();
+                    if let Some(model) = self.config.session_model(provider, model_id) {
+                        state.model = model;
                     }
                 }
                 SessionPayload::ThinkingLevelChange { thinking_level } => {
@@ -591,7 +619,20 @@ pub struct ValueBashResult {
     pub full_output_path: Option<String>,
 }
 
-fn resolve_model(provider: &str, requested: Option<&str>) -> Result<Model, RuntimeError> {
+fn resolve_model(config: &RuntimeConfig) -> Result<Model, RuntimeError> {
+    let provider = config.provider.as_str();
+    let requested = config.model.as_deref();
+    if provider == OPENAI_COMPATIBLE {
+        return requested
+            .and_then(|model| config.session_model(provider, model))
+            .ok_or_else(|| {
+                ProviderConfigError::MissingOption {
+                    provider: provider.into(),
+                    option: "--model",
+                }
+                .into()
+            });
+    }
     let default =
         provider_info(provider).ok_or_else(|| ProviderConfigError::Unknown(provider.into()))?;
     let id = requested.unwrap_or(default.default_model);
@@ -616,6 +657,24 @@ fn resolve_model(provider: &str, requested: Option<&str>) -> Result<Model, Runti
         });
     }
     Err(RuntimeError::ModelNotFound(provider.into(), id.into()))
+}
+
+fn compatible_model(id: &str, base_url: Option<&str>) -> Model {
+    Model {
+        id: id.into(),
+        name: id.into(),
+        api: "openai-completions".into(),
+        provider: OPENAI_COMPATIBLE.into(),
+        base_url: base_url.unwrap_or_default().into(),
+        reasoning: false,
+        input: vec!["text".into()],
+        cost: ModelCost::default(),
+        context_window: 32_768,
+        max_tokens: 0, // Use the server's output limit.
+        headers: Default::default(),
+        compat: None,
+        thinking_level_map: Default::default(),
+    }
 }
 
 fn clamp_thinking(model: &Model, requested: ThinkingLevel) -> ThinkingLevel {
@@ -662,7 +721,9 @@ fn build_harness(
     let provider = create_provider(
         &model.provider,
         Some(&model.id),
-        config.base_url.as_deref().or(Some(&model.base_url)),
+        config
+            .base_url_for(&model.provider)
+            .or(Some(&model.base_url)),
     )?;
     let mut harness = HarnessConfig::new(&config.system_prompt);
     harness.steering_mode = queue_mode(steering_mode);

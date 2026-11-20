@@ -1,5 +1,6 @@
-use std::io::Write as _;
+use std::io::{IsTerminal as _, Write as _};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
@@ -34,7 +35,7 @@ enum LegacyFormat {
     about = "Headless Pi-compatible Rust agent harness"
 )]
 struct Args {
-    /// Prompt. Pass '-' or omit it to read stdin (except in RPC mode).
+    /// Prompt. Omit it for interactive text mode, or pass '-' to read stdin.
     prompt: Option<String>,
     #[arg(long)]
     provider: Option<String>,
@@ -175,7 +176,52 @@ async fn main() -> Result<()> {
     if mode == Mode::Rpc {
         return pi_rust::rpc::run_rpc(runtime).await;
     }
+    if mode == Mode::Text && args.prompt.is_none() && std::io::stdin().is_terminal() {
+        return run_repl(runtime).await;
+    }
 
+    let prompt = read_prompt(args.prompt).await?;
+    run_prompt(&runtime, mode, prompt).await
+}
+
+async fn run_repl(runtime: Arc<AgentSessionRuntime>) -> Result<()> {
+    loop {
+        eprint!("pi> ");
+        std::io::stderr().flush()?;
+
+        // Read only between turns so tool subprocesses can use stdin during a turn.
+        // A detached reader lets Ctrl-C exit even while stdin is blocked.
+        let (send_line, receive_line) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            let result = std::io::stdin()
+                .read_line(&mut line)
+                .map(|bytes| (bytes != 0).then_some(line));
+            let _ = send_line.send(result);
+        });
+        let line = tokio::select! {
+            line = receive_line => line.context("read terminal input")??,
+            signal = tokio::signal::ctrl_c() => {
+                signal.context("install Ctrl-C handler")?;
+                return Ok(());
+            }
+        };
+        let Some(line) = line else {
+            return Ok(());
+        };
+        let prompt = line.trim_end_matches(['\r', '\n']);
+        if prompt.trim() == "/exit" {
+            return Ok(());
+        }
+        if !prompt.trim().is_empty()
+            && let Err(error) = run_prompt(&runtime, Mode::Text, prompt.to_owned()).await
+        {
+            eprintln!("{error:#}");
+        }
+    }
+}
+
+async fn run_prompt(runtime: &AgentSessionRuntime, mode: Mode, prompt: String) -> Result<()> {
     let mut events = runtime.subscribe();
     let event_task = tokio::spawn(async move {
         while let Ok(event) = events.recv().await {
@@ -201,18 +247,21 @@ async fn main() -> Result<()> {
             }
         }
     });
-    let prompt = read_prompt(args.prompt).await?;
-    let runner = runtime.clone();
-    let run_task = tokio::spawn(async move { runner.prompt(prompt).await });
-    let result = tokio::select! {
-        result = run_task => result.context("agent task panicked")?,
+    let run = runtime.prompt(prompt);
+    tokio::pin!(run);
+    let (interrupted, result) = tokio::select! {
+        biased;
+        result = &mut run => (false, result),
         signal = tokio::signal::ctrl_c() => {
             signal.context("install Ctrl-C handler")?;
             runtime.abort().await;
-            bail!("aborted");
+            (true, run.await)
         }
     };
     event_task.await.context("event task panicked")?;
+    if interrupted {
+        bail!("aborted");
+    }
     result?;
     if mode == Mode::Text {
         println!();
