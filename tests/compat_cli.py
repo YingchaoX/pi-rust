@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import pty
 import queue
+import re
 import select
 import struct
 import subprocess
@@ -38,6 +39,11 @@ class ModelHandler(http.server.BaseHTTPRequestHandler):
             self.server.unblock.wait(TIMEOUT)
         tool_result = any(message["role"] == "tool" for message in request["messages"])
         chunks = [{"choices": [{"delta": {"content": "answer <tag>"}}]}]
+        if text == "table":
+            chunks = [{"choices": [{"delta": {"content": (
+                "## 工具\n\n| 工具 | 用途 |\n| --- | --- |\n"
+                "| `read` | 读取文件 |\n| `write` | 写入文件 |"
+            )}}]}]
         if text == "tools" and not tool_result:
             chunks = [
                 {"choices": [{"delta": {"reasoning_content": "plan"}}]},
@@ -250,13 +256,29 @@ class Compat(unittest.TestCase):
                 child.wait(timeout=TIMEOUT)
         self.addCleanup(cleanup)
 
+        chunks = queue.Queue()
+        stopped = threading.Event()
+        def drain_output():
+            while not stopped.is_set():
+                if select.select([master], [], [], 0.05)[0]:
+                    chunks.put(os.read(master, 65536))
+        reader = threading.Thread(target=drain_output, daemon=True)
+        reader.start()
+        def stop_reader():
+            stopped.set()
+            reader.join(timeout=TIMEOUT)
+        self.addCleanup(stop_reader)
+
         def read_until(needle):
             deadline = time.monotonic() + TIMEOUT
             data = b""
             while needle not in data and time.monotonic() < deadline:
-                if select.select([master], [], [], 0.2)[0]:
-                    data += os.read(master, 65536)
+                try:
+                    data += chunks.get(timeout=max(0, deadline - time.monotonic()))
+                except queue.Empty:
+                    break
             self.assertIn(needle, data)
+            return data
 
         return child, master, slave, before, read_until
 
@@ -304,6 +326,25 @@ class Compat(unittest.TestCase):
         os.write(master, b"/exit\r")
         self.assertEqual(child.wait(timeout=TIMEOUT), 0)
         self.assertEqual(termios.tcgetattr(slave), before)
+
+    def test_terminal_renders_markdown_table(self):
+        child, master, _, _, read_until = self.terminal()
+        read_until(b"pi> ")
+        os.write(master, b"table\r")
+        screen = read_until("┘".encode()).decode()
+        screen = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", screen)
+        rows = [line for line in screen.splitlines() if line.startswith("│")]
+        self.assertEqual(rows, [
+            "│ 工具  │ 用途     │",
+            "│ read  │ 读取文件 │",
+            "│ write │ 写入文件 │",
+        ])
+        os.write(master, b"/exit\r")
+        self.assertEqual(child.wait(timeout=TIMEOUT), 0)
+
+        printed = subprocess.run([*self.config, "table"], capture_output=True, check=True).stdout
+        self.assertIn(b"| `read` |", printed)
+        self.assertNotIn(b"\x1b[", printed)
 
 
 if __name__ == "__main__":

@@ -87,7 +87,6 @@ jobs:
         shell: bash
         run: |
           binary="target/${{ matrix.target }}/release/${{ matrix.executable }}"
-          test "$(stat -c %s "$binary")" -lt 10000000
           ! readelf -l "$binary" | grep -q INTERP
           ! readelf -d "$binary" | grep -q NEEDED
           "$binary" --version
@@ -111,6 +110,15 @@ jobs:
           Copy-Item "target/${{ matrix.target }}/release/${{ matrix.executable }}" $packageDir
           Copy-Item README.md, LICENSE, NOTICE $packageDir
           Compress-Archive -Path "$packageDir/*" -DestinationPath "dist/${{ matrix.asset }}.zip"
+
+      - name: Check release sizes
+        shell: bash
+        run: |
+          for file in "target/${{ matrix.target }}/release/${{ matrix.executable }}" "dist/${{ matrix.asset }}.${{ matrix.extension }}"; do
+            bytes=$(wc -c < "$file")
+            echo "$file: $bytes bytes"
+            test "$bytes" -le 10000000
+          done
 
       - name: Upload packaged binary
         uses: actions/upload-artifact@v7

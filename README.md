@@ -103,6 +103,8 @@ To use the same endpoint by default, save these values in `~/.pi-rust/agent/sett
 
 Run `pi-rust` in a terminal to enter an interactive session. Each line continues the same conversation. Type `/exit` or press Ctrl-D to leave. Run `pi-rust "Inspect this repository"` for a single turn, or pipe a prompt into stdin.
 
+The interactive terminal renders Markdown replies and summarizes tool activity. Press Ctrl-O to show the latest tool output.
+
 `defaultBaseUrl` applies to `defaultProvider`, and `--base-url` overrides it.
 
 The default tools are `read,bash,edit,write`. Passing `--tools` creates an allow-list; optional tools must be enabled explicitly:

@@ -5,17 +5,38 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 use crossterm::{
-    cursor::MoveToColumn,
+    cursor::{MoveDown, MoveToColumn, MoveUp, RestorePosition, SavePosition},
     event::{
         self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind,
         KeyModifiers,
     },
     execute,
+    style::{Color, Stylize},
     terminal::{Clear, ClearType, disable_raw_mode, enable_raw_mode},
 };
-use pi_rust::protocol::{AgentEvent, ProviderEvent};
+use pi_rust::protocol::{AgentEvent, AssistantContent, Message, ProviderEvent};
 use pi_rust::runtime::{AgentSessionRuntime, RuntimeError};
 use pi_rust::session::{SessionError, SessionPayload, resolve_session, saved_sessions};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+mod markdown;
+
+const ACCENT: Color = Color::Rgb {
+    r: 174,
+    g: 157,
+    b: 235,
+};
+const MUTED: Color = Color::DarkGrey;
+const USER_BACKGROUND: Color = Color::Rgb {
+    r: 30,
+    g: 54,
+    b: 68,
+};
+const USER_FOREGROUND: Color = Color::Rgb {
+    r: 233,
+    g: 241,
+    b: 247,
+};
 
 struct Terminal;
 
@@ -65,53 +86,114 @@ impl Editor {
         self.replace(&text);
     }
 
-    fn redraw(&self, running: bool, preview: &str) -> Result<()> {
+    fn redraw(&self, running: bool, preview: &str, model: &str) -> Result<()> {
         let mut out = stdout().lock();
-        execute!(out, MoveToColumn(0), Clear(ClearType::CurrentLine))?;
-        let columns = crossterm::terminal::size()?.0;
-        let width = if columns == 0 {
-            64
-        } else {
-            columns.saturating_sub(16)
-        } as usize;
-        let start = self.cursor.saturating_sub(width / 2);
-        let input = self
-            .input
-            .iter()
-            .skip(start)
-            .take(width)
-            .collect::<String>();
-        let prefix = if running { "running> " } else { "pi> " };
-        write!(out, "{prefix}{input}")?;
-        if running && input.is_empty() {
-            let preview: String = preview
-                .chars()
-                .filter(|character| !character.is_control())
-                .take(width)
-                .collect();
-            write!(out, "{preview}")?;
+        let divider = "─".repeat(terminal_width()?).with(ACCENT);
+        write!(out, "{divider}\r\n\r\n{divider}\r\n")?;
+        execute!(out, MoveUp(2))?;
+        drop(out);
+        self.draw_input()?;
+        draw_status(running, preview, model)
+    }
+
+    fn draw_input(&self) -> Result<()> {
+        let mut out = stdout().lock();
+        let columns = terminal_width()?;
+        let prefix = if columns > 5 { "pi> " } else { "›" };
+        let width = columns.saturating_sub(prefix.width()).max(1);
+        let mut start = self.cursor;
+        let mut cursor_column = 0;
+        for character in self.input[..self.cursor].iter().rev() {
+            let cells = character.width().unwrap_or(0);
+            if cursor_column + cells >= width {
+                break;
+            }
+            cursor_column += cells;
+            start -= 1;
         }
-        let column = u16::try_from(prefix.len() + self.cursor - start).unwrap_or(u16::MAX);
-        execute!(out, MoveToColumn(column))?;
+        let input = self.input[start..].iter().collect::<String>();
+        let visible = markdown::wrap(&input, width)[0];
+        execute!(out, MoveToColumn(0), Clear(ClearType::CurrentLine))?;
+        write!(out, "{}{visible}", prefix.with(ACCENT))?;
+        execute!(out, MoveToColumn((prefix.width() + cursor_column) as u16))?;
         out.flush()?;
         Ok(())
     }
 }
 
-fn clear_input() -> Result<()> {
-    execute!(stdout(), MoveToColumn(0), Clear(ClearType::CurrentLine))?;
+fn draw_status(running: bool, preview: &str, model: &str) -> Result<()> {
+    let status = if running {
+        format!(
+            "Working · Esc to cancel  {}",
+            safe_text(preview).replace('\t', " ")
+        )
+    } else {
+        model.to_owned()
+    };
+    let visible = markdown::wrap(&status, terminal_width()?)[0];
+    let mut out = stdout().lock();
+    execute!(
+        out,
+        SavePosition,
+        MoveDown(2),
+        MoveToColumn(0),
+        Clear(ClearType::CurrentLine)
+    )?;
+    write!(out, "{}", visible.with(MUTED))?;
+    execute!(out, RestorePosition)?;
     Ok(())
 }
 
-fn display(text: &str) -> Result<()> {
-    let safe = text
-        .chars()
+fn clear_input() -> Result<()> {
+    execute!(
+        stdout(),
+        MoveUp(1),
+        MoveToColumn(0),
+        Clear(ClearType::FromCursorDown)
+    )?;
+    Ok(())
+}
+
+fn terminal_width() -> Result<usize> {
+    let columns = crossterm::terminal::size()?.0;
+    Ok(if columns == 0 {
+        79
+    } else {
+        usize::from(columns.saturating_sub(1).max(1))
+    })
+}
+
+fn safe_text(text: &str) -> String {
+    text.chars()
         .filter(|character| !character.is_control() || matches!(character, '\n' | '\t'))
-        .collect::<String>();
+        .collect()
+}
+
+fn display(text: &str) -> Result<()> {
+    display_styled(&safe_text(text))
+}
+
+fn display_styled(text: &str) -> Result<()> {
     let mut out = stdout().lock();
-    write!(out, "{}\r\n", safe.replace('\n', "\r\n"))?;
+    write!(out, "{}\r\n", text.replace('\n', "\r\n"))?;
     out.flush()?;
     Ok(())
+}
+
+fn display_user(text: &str) -> Result<()> {
+    let width = terminal_width()?;
+    let mut card = String::from("\n");
+    let text = safe_text(text).replace('\t', "    ");
+    for line in markdown::wrap(&text, width.saturating_sub(2).max(1)) {
+        let padding = " ".repeat(width.saturating_sub(line.width() + 1));
+        card.push_str(&format!(
+            "{}\n",
+            format!(" {line}{padding}")
+                .with(USER_FOREGROUND)
+                .on(USER_BACKGROUND)
+        ));
+    }
+    display_styled(&card)
 }
 
 pub async fn run(runtime: Arc<AgentSessionRuntime>, agent_dir: PathBuf) -> Result<()> {
@@ -129,47 +211,86 @@ pub async fn run(runtime: Arc<AgentSessionRuntime>, agent_dir: PathBuf) -> Resul
     let mut interval = tokio::time::interval(Duration::from_millis(25));
     let mut running = false;
     let mut stream_line = String::new();
+    let mut preview_changed = false;
     let mut selection = Vec::new();
-    editor.redraw(running, &stream_line)?;
+    let mut model = safe_text(&runtime.snapshot().await?.model.id).replace(['\n', '\t'], " ");
+    let mut last_tool_result = None;
+    editor.redraw(running, &stream_line, &model)?;
     loop {
         tokio::select! {
             received = events.recv() => {
                 let event = match received {
                     Ok(event) => event,
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        clear_input()?;
+                        break;
+                    }
                 };
-                clear_input()?;
                 match event {
-                    AgentEvent::MessageUpdate { update: ProviderEvent::TextDelta { delta }, .. } => {
-                        stream_line.push_str(&delta);
-                        if let Some((complete, remainder)) = stream_line.rsplit_once('\n') {
-                            display(complete)?;
+                    AgentEvent::MessageUpdate {
+                        update: ProviderEvent::TextDelta { delta } | ProviderEvent::ThinkingDelta { delta },
+                        ..
+                    } => {
+                        if let Some((_, remainder)) = delta.rsplit_once('\n') {
                             stream_line = remainder.to_owned();
+                        } else {
+                            stream_line.push_str(&delta);
                         }
-                    }
-                    AgentEvent::MessageEnd { message: pi_rust::protocol::Message::Assistant { .. } } => {
-                        if !stream_line.is_empty() {
-                            display(&std::mem::take(&mut stream_line))?;
+                        if stream_line.len() > 512 {
+                            let start = stream_line.ceil_char_boundary(stream_line.len() - 512);
+                            stream_line.drain(..start);
                         }
+                        preview_changed = true;
+                        continue;
                     }
-                    AgentEvent::ToolExecutionStart { tool_name, args, .. } => display(&format!("[{tool_name}] {args}"))?,
+                    AgentEvent::MessageEnd { message: Message::Assistant { content, .. } } => {
+                        clear_input()?;
+                        let width = terminal_width()?;
+                        for block in content {
+                            if let AssistantContent::Text { text } = block
+                                && !text.trim().is_empty()
+                            {
+                                display_styled(&format!("{}\n", markdown::render(&text, width)))?;
+                            }
+                        }
+                        stream_line.clear();
+                    }
+                    AgentEvent::ToolExecutionStart { tool_name, .. } => {
+                        clear_input()?;
+                        display_styled(&format!("{} {}", "↳".with(MUTED), safe_text(&tool_name).with(ACCENT)))?;
+                    }
                     AgentEvent::ToolExecutionEnd { tool_name, result, is_error, .. } => {
-                        display(&format!("[{tool_name}{}]\n{result}", if is_error { " failed" } else { "" }))?;
+                        clear_input()?;
+                        let summary = if is_error { "failed" } else { "done" };
+                        display_styled(&format!("{}  {}", format!("{} {summary}", safe_text(&tool_name)).with(if is_error { Color::Red } else { Color::Green }), "Ctrl+O  output".with(MUTED)))?;
+                        last_tool_result = Some(result);
                     }
                     AgentEvent::AgentSettled { aborted } => {
+                        clear_input()?;
                         running = false;
+                        stream_line.clear();
                         if aborted { display("Aborted")?; }
                     }
-                    _ => {}
+                    _ => continue,
                 }
-                editor.redraw(running, &stream_line)?;
+                editor.redraw(running, &stream_line, &model)?;
+                preview_changed = false;
             }
             _ = interval.tick() => {
                 if !event::poll(Duration::ZERO)? {
+                    if preview_changed {
+                        draw_status(running, &stream_line, &model)?;
+                        preview_changed = false;
+                    }
                     continue;
                 }
+                let mut redraw = false;
                 match event::read()? {
+                    Event::Resize(..) => {
+                        clear_input()?;
+                        redraw = true;
+                    }
                     Event::Paste(text) => {
                         let pasted = text.chars().map(|character| {
                             if matches!(character, '\n' | '\r' | '\t') { ' ' } else { character }
@@ -184,6 +305,7 @@ pub async fn run(runtime: Arc<AgentSessionRuntime>, agent_dir: PathBuf) -> Resul
                                 if running {
                                     runtime.abort().await;
                                 } else if editor.input.is_empty() {
+                                    clear_input()?;
                                     break;
                                 } else {
                                     editor.replace("");
@@ -194,7 +316,17 @@ pub async fn run(runtime: Arc<AgentSessionRuntime>, agent_dir: PathBuf) -> Resul
                                 editor.replace("");
                                 selection.clear();
                             }
-                            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) && !running && editor.input.is_empty() => break,
+                            KeyCode::Char('o') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                                if let Some(result) = &last_tool_result {
+                                    clear_input()?;
+                                    display(result)?;
+                                    redraw = true;
+                                }
+                            }
+                            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) && !running && editor.input.is_empty() => {
+                                clear_input()?;
+                                break;
+                            }
                             KeyCode::Char(character) if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
                                 editor.input.insert(editor.cursor, character);
                                 editor.cursor += 1;
@@ -219,33 +351,37 @@ pub async fn run(runtime: Arc<AgentSessionRuntime>, agent_dir: PathBuf) -> Resul
                                     line = String::clone(command);
                                 }
                                 selection.clear();
-                                if line.trim().is_empty() { editor.redraw(running, &stream_line)?; continue; }
-                                if matches!(line.trim(), "/exit" | "/quit") {
-                                    runtime.abort().await;
-                                    runtime.wait_for_idle().await;
-                                    break;
-                                }
-                                clear_input()?;
-                                display(&format!("› {line}"))?;
-                                editor.history.push(line.clone());
-                                if editor.history.len() > 500 { editor.history.remove(0); }
-                                if line.starts_with('/') {
-                                    if let Err(error) = slash(&runtime, &agent_dir, &line, running, &mut selection).await {
-                                        display(&error.to_string())?;
+                                if !line.trim().is_empty() {
+                                    clear_input()?;
+                                    if matches!(line.trim(), "/exit" | "/quit") {
+                                        runtime.abort().await;
+                                        runtime.wait_for_idle().await;
+                                        break;
                                     }
-                                } else if running {
-                                    runtime.steer(line).await?;
-                                } else {
-                                    running = true;
-                                    let runtime = runtime.clone();
-                                    let (ready, admitted) = tokio::sync::oneshot::channel();
-                                    tokio::spawn(async move {
-                                        let _ = runtime.prompt_with_admission(line, async {
-                                            let _ = ready.send(());
-                                        }).await;
-                                    });
-                                    admitted.await?;
-
+                                    display_user(&line)?;
+                                    editor.history.push(line.clone());
+                                    if editor.history.len() > 500 { editor.history.remove(0); }
+                                    if line.starts_with('/') {
+                                        if let Err(error) = slash(&runtime, &agent_dir, &line, running, &mut selection).await {
+                                            display(&error.to_string())?;
+                                        }
+                                        if !running {
+                                            model = safe_text(&runtime.snapshot().await?.model.id).replace(['\n', '\t'], " ");
+                                        }
+                                    } else if running {
+                                        runtime.steer(line).await?;
+                                    } else {
+                                        running = true;
+                                        let runtime = runtime.clone();
+                                        let (ready, admitted) = tokio::sync::oneshot::channel();
+                                        tokio::spawn(async move {
+                                            let _ = runtime.prompt_with_admission(line, async {
+                                                let _ = ready.send(());
+                                            }).await;
+                                        });
+                                        admitted.await?;
+                                    }
+                                    redraw = true;
                                 }
                             }
                             _ => {}
@@ -253,11 +389,18 @@ pub async fn run(runtime: Arc<AgentSessionRuntime>, agent_dir: PathBuf) -> Resul
                     }
                     _ => {}
                 }
-                editor.redraw(running, &stream_line)?;
+                if redraw {
+                    editor.redraw(running, &stream_line, &model)?;
+                } else {
+                    editor.draw_input()?;
+                    if preview_changed {
+                        draw_status(running, &stream_line, &model)?;
+                    }
+                }
+                preview_changed = false;
             }
         }
     }
-    clear_input()?;
     tokio::fs::create_dir_all(&agent_dir).await?;
     tokio::fs::write(history_path, serde_json::to_vec(&editor.history)?).await?;
     Ok(())

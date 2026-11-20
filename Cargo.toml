@@ -1,6 +1,6 @@
 [package]
 name = "pi-rust"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
 rust-version = "1.94.1"
 license = "MIT"
@@ -43,6 +43,7 @@ aws-types = { version = "1", optional = true }
 bytes = "1"
 base64 = "0.22"
 crossterm = { version = "0.29", default-features = false, features = ["events", "bracketed-paste", "windows"] }
+pulldown-cmark = { version = "0.13", default-features = false }
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"
@@ -53,6 +54,7 @@ sha2 = "0.10"
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = "0.7"
+unicode-width = "0.2"
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
 
 [dev-dependencies]
