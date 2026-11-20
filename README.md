@@ -114,6 +114,61 @@ pi-rust --provider deepseek \
   "Audit this repository without changing files"
 ```
 
+## Offline and intranet setup
+
+Download the Linux x86-64 archive on a connected machine, then transfer it to the target server. The v0.1.3 Linux package uses static musl linking. Running the prebuilt binary requires no Rust installation, public internet access, or OAuth login. The server must be able to reach the model endpoint on the intranet or loopback.
+
+```bash
+tar -xzf pi-rust-linux-x86_64.tar.gz
+install -Dm755 pi-rust-linux-x86_64/pi-rust "$HOME/.local/bin/pi-rust"
+export PATH="$HOME/.local/bin:$PATH"
+mkdir -p "$HOME/.pi-rust/agent"
+pi-rust --version
+```
+
+Download the archive from the [v0.1.3 release](https://github.com/YingchaoX/pi-rust/releases/tag/v0.1.3).
+
+Save the provider and model in `~/.pi-rust/agent/models.json`. Replace the base URL and model ID with the values from your server. The base URL ends at `/v1` in this example. pi-rust appends `/chat/completions`.
+
+```json
+{
+  "providers": {
+    "intranet": {
+      "baseUrl": "http://127.0.0.1:8000/v1",
+      "api": "openai-completions",
+      "apiKey": "INTRANET_API_KEY",
+      "models": [
+        {
+          "id": "Qwen3-32B",
+          "contextWindow": 32768,
+          "maxTokens": 8192
+        }
+      ]
+    }
+  }
+}
+```
+
+Set `INTRANET_API_KEY` in the process environment when the endpoint requires a bearer token. For an endpoint without authentication, remove the `apiKey` field. Set the context window and output limit to match your server.
+
+To launch with plain `pi-rust`, select that entry in `~/.pi-rust/agent/settings.json`:
+
+```json
+{
+  "defaultProvider": "intranet",
+  "defaultModel": "Qwen3-32B"
+}
+```
+
+Use `pi-rust --list-models Qwen3-32B` to check the registry, then run a one-turn request to check the endpoint. You can also select the registry entry directly without changing your default.
+
+```bash
+pi-rust --model intranet/Qwen3-32B --ephemeral "Reply with OK"
+pi-rust
+```
+
+Place both files in the directory selected by `--agent-dir` or `PI_CODING_AGENT_DIR` if you use a custom agent directory.
+
 ## RPC mode
 
 RPC mode is the stable headless boundary for harness evaluation. It reserves stdout for one JSON object per line; logs and diagnostics go to stderr.
