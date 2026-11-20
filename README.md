@@ -61,7 +61,7 @@ cargo build --release --locked --bin pi-rust
 ./target/release/pi-rust --help
 ```
 
-The default release is a size-optimized single executable. Build with `--features bedrock` to include the AWS SDK and Bedrock provider.
+The Linux x86-64 release uses static musl linking and runs without a system glibc dependency. The release workflow checks that the Linux executable is under 10 MB. Build with `--features bedrock` to include the AWS SDK and Bedrock provider.
 
 ## Quick start
 

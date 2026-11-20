@@ -39,7 +39,7 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
+            target: x86_64-unknown-linux-musl
             asset: pi-rust-linux-x86_64
             executable: pi-rust
             archive: tar
@@ -75,8 +75,22 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
+      - name: Install musl toolchain
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }} --bin pi-rust
+
+      - name: Verify portable Linux binary
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          binary="target/${{ matrix.target }}/release/${{ matrix.executable }}"
+          test "$(stat -c %s "$binary")" -lt 10000000
+          ! readelf -l "$binary" | grep -q INTERP
+          ! readelf -d "$binary" | grep -q NEEDED
+          "$binary" --version
 
       - name: Package Unix archive
         if: matrix.archive == 'tar'
